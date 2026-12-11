@@ -885,6 +885,17 @@ fn skill_release_url(version: &str) -> String {
     } else {
         STABLE_RELEASE_TAG_PREFIX
     };
+    // A build of its own (a fork's `0.73.7-watch.1`, a `+local` build) has no
+    // release of that name: its skill pack is the one released with the
+    // version it was built from.
+    let base;
+    let version = match semver::Version::parse(version) {
+        Ok(parsed) if !is_nightly_version(version) && (!parsed.pre.is_empty() || !parsed.build.is_empty()) => {
+            base = format!("{}.{}.{}", parsed.major, parsed.minor, parsed.patch);
+            base.as_str()
+        }
+        _ => version,
+    };
     format!(
         "https://github.com/trycua/cua/releases/download/{tag_prefix}{version}/\
          {STABLE_RELEASE_TAG_PREFIX}{version}-skills.tar.gz"
@@ -1590,6 +1601,14 @@ mod tests {
              nightly-cua-driver-rs-v0.19.4-nightly.20260812.3097/\
              cua-driver-rs-v0.19.4-nightly.20260812.3097-skills.tar.gz"
         );
+    }
+
+    #[test]
+    fn a_build_of_its_own_uses_the_skill_pack_of_its_base_release() {
+        let base = "https://github.com/trycua/cua/releases/download/\
+                    cua-driver-rs-v0.73.7/cua-driver-rs-v0.73.7-skills.tar.gz";
+        assert_eq!(skill_release_url("0.73.7-watch.1"), base);
+        assert_eq!(skill_release_url("0.73.7+local"), base);
     }
 
     /// Build a gzipped tarball with the entries given as
