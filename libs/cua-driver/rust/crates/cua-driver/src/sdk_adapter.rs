@@ -375,6 +375,12 @@ impl SdkAdapter {
         Ok(())
     }
 
+    /// A transport session id in this runtime's private namespace: the form a
+    /// tool sees as `_transport_session_id` for the calls that transport carries.
+    pub fn private_transport_id(&self, transport_session: &str) -> String {
+        format!("{}{}", self.runtime_prefix, transport_session)
+    }
+
     pub fn end_transport_sessions(&self, transport_session: &str) -> usize {
         let owner = format!("{}{}", self.runtime_prefix, transport_session);
         cua_driver_core::session::end_sessions_for_owner(

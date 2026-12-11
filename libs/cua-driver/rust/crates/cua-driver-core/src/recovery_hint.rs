@@ -474,6 +474,32 @@ static RULES: &[Rule] = &[
             .call(Ctx::check_permissions())
         },
     },
+    // The person watching took the window over, or was handed it.
+    Rule {
+        codes: &["user_in_control"],
+        build: |c| {
+            match c.structured.get("reason").and_then(Value::as_str) {
+                Some("handed_back") => {
+                    let mut arguments = Map::new();
+                    if let Some(session) = &c.seed.session {
+                        arguments.insert("session".into(), json!(session));
+                    }
+                    RecoveryHint::new(
+                        "The person handed the window back. Claim it with claim_control, then read \
+                         the window again before acting.",
+                    )
+                    .call(Some(NextCall {
+                        tool: "claim_control",
+                        arguments,
+                    }))
+                }
+                _ => RecoveryHint::new(
+                    "The person watching holds this window. Do not retry or reach it another way; \
+                     tell the user you are waiting, and call claim_control after they hand it back.",
+                ),
+            }
+        },
+    },
     // Sessions.
     Rule {
         codes: &["session_ended"],

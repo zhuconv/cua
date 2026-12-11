@@ -18,6 +18,7 @@ pub mod capture_exclusion;
 pub mod capture_utils;
 pub mod cursor_options;
 pub mod cursor_pose;
+pub mod feed;
 pub mod motion;
 pub mod motion_defaults;
 pub mod pose_stream;
@@ -28,6 +29,7 @@ pub mod surface_fit;
 pub mod theme;
 pub mod theme_artifact;
 pub mod trajectory;
+pub mod watched;
 /// The `classic` glide's Dubins planner, now in `cua-cursor-motion`.
 pub use cua_cursor_motion::dubins as path_planner;
 pub mod z_order;

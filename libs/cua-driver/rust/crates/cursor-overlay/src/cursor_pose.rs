@@ -125,7 +125,9 @@ const ROTATE_RAMP_OUT_SECS: f64 = 0.25;
 
 /// Centre of the upright `cua.default` arrow body, in points from the
 /// hotspot (x right, y down).
-pub const BODY_OFFSET_PT: (f64, f64) = (2.0, 11.9);
+pub const BODY_OFFSET_PT: (f64, f64) = (2.0 * AT_42_PT, 11.9 * AT_42_PT);
+/// Measured on the 42-point arrow; scaled to the size it is drawn at (Agent Watch fork: 33 points).
+const AT_42_PT: f64 = crate::theme::DISPLAY_SIZE as f64 / 42.0;
 
 /// Direction from the arrow body to its tip (the hotspot) for the upright
 /// arrow, in radians, y down.
@@ -134,7 +136,7 @@ pub fn tip_axis() -> f64 {
 }
 
 /// Halo diameter is twice this, in points.
-pub const HALO_RADIUS_PT: f32 = 14.0;
+pub const HALO_RADIUS_PT: f32 = 14.0 * crate::theme::DISPLAY_SIZE / 42.0;
 /// Halo opacity at its centre; it fades to 0 at the edge.
 pub const HALO_PEAK_ALPHA: f32 = 0.11;
 /// Halo gradient stops: (offset from the centre 0..1, share of the peak).
@@ -329,9 +331,9 @@ mod tests {
             dy = (dy.0.min(f.dy), dy.1.max(f.dy));
             tilt = (tilt.0.min(f.tilt), tilt.1.max(f.tilt));
         }
-        // About 3.3 pt of sway, 3.9 pt of bob and 5° of tilt, peak to peak.
-        assert!((dx.1 - dx.0 - 3.28).abs() < 0.01, "{dx:?}");
-        assert!((dy.1 - dy.0 - 3.94).abs() < 0.01, "{dy:?}");
+        // About 3.3 pt of sway, 3.9 pt of bob (at 42 points; scaled with the cursor) and 5° of tilt, peak to peak.
+        assert!((dx.1 - dx.0 - 3.28 * AT_42_PT).abs() < 0.01, "{dx:?}");
+        assert!((dy.1 - dy.0 - 3.94 * AT_42_PT).abs() < 0.01, "{dy:?}");
         assert!(
             (tilt.1 - tilt.0 - 5f64.to_radians()).abs() < 1e-6,
             "{tilt:?}"
@@ -512,7 +514,7 @@ mod tests {
         for animation in custom.actions.values_mut() {
             for frame in &mut animation.frames {
                 for command in &mut frame.commands {
-                    if command.fill == Some(crate::DEFAULT_CURSOR_FILL) {
+                    if command.fill == Some(crate::theme::ARTWORK_PALETTE_KEY) {
                         command.fill = Some([250, 120, 20, 255]);
                     }
                 }

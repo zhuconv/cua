@@ -647,7 +647,7 @@ fn append_geometry(builder: &mut PathBuilder, geometry: &CompiledGeometry) {
 }
 
 fn resolved_color(mut color: [u8; 4], tint: Option<[u8; 4]>) -> [u8; 4] {
-    if color[0..3] == crate::theme::DEFAULT_CURSOR_FILL[0..3] {
+    if color[0..3] == crate::theme::ARTWORK_PALETTE_KEY[0..3] {
         if let Some(tint) = tint {
             color[0..3].copy_from_slice(&tint[0..3]);
         }

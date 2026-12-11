@@ -540,6 +540,19 @@ impl RenderStateCore {
             || self.session_badge_needs_frame_tick()
             || self.has_resting_motion()
             || self.idle_fade_in_progress()
+            || self.returns_for_watcher()
+    }
+
+    /// Whether a person is watching the window this cursor is pinned above
+    /// (`crate::watched`).
+    pub fn watched(&self) -> bool {
+        self.pinned_wid.is_some_and(crate::watched::is_watched)
+    }
+
+    /// A cursor that faded, or is fading, above a window a person now
+    /// watches: the next ticks bring it back.
+    fn returns_for_watcher(&self) -> bool {
+        self.visible && self.placed && self.idle_alpha < 1.0 && self.watched()
     }
 
     /// Time until the idle fade starts for a placed, visible, settled cursor,
@@ -875,10 +888,13 @@ impl RenderStateCore {
             // like motion does. The display action a move, snap or click
             // plays after itself does not: that motion already restarted
             // the clock, and the timeout counts from it.
+            // So does a person watching the window it works in
+            // (`crate::watched`): it stays where it was between actions.
             let moving = self.is_moving()
                 || self.click_t.is_some()
                 || self.pressed
-                || (self.semantic_cue && self.visual.resolved_action != CursorAction::Idle);
+                || (self.semantic_cue && self.visual.resolved_action != CursorAction::Idle)
+                || self.watched();
             let mut idle = AgentCursorVisibility::new();
             idle.set_idle_secs(self.idle_secs);
             idle.tick(dt, moving);
@@ -2746,6 +2762,59 @@ mod agent_idle_tests {
         assert!(!core.is_revealed(), "hidden after the fade at {t}s");
     }
 
+    /// A person watching the window keeps the cursor above it in sight, brings
+    /// back one that had faded, and lets it fade again once they stop.
+    #[test]
+    fn a_watched_window_keeps_its_cursor_until_the_watch_ends() {
+        // A window id no other test watches.
+        const WID: u64 = 9_200_001;
+        let mut core = placed();
+        core.apply_command_base(OverlayCommand::PinAbove(WID), false, false);
+        let idle = AGENT_CURSOR_IDLE_TIMEOUT.as_secs_f64();
+        let fade = AGENT_CURSOR_FADE.as_secs_f64();
+        let step = 0.05;
+        let run = |core: &mut RenderStateCore, secs: f64| {
+            let mut t = 0.0;
+            while t < secs {
+                core.tick_motion(step);
+                t += step;
+            }
+        };
+        run(&mut core, idle + fade + step);
+        assert!(!core.is_revealed(), "faded before anyone watched");
+        assert!(!core.needs_frame_tick());
+
+        crate::watched::hold(WID, std::time::Duration::from_secs(30));
+        assert!(core.needs_frame_tick(), "a watch wakes the faded cursor");
+        run(&mut core, 2.0 * step);
+        assert!(core.is_revealed(), "back for the watcher");
+        run(&mut core, 2.0 * idle);
+        assert!(core.is_revealed(), "kept while watched");
+
+        crate::watched::release(WID);
+        run(&mut core, idle - 0.5);
+        assert!(core.is_revealed(), "the timeout counts from the watch's end");
+        run(&mut core, 0.5 + fade + step);
+        assert!(!core.is_revealed(), "faded once the watch ended");
+    }
+
+    /// A watch of another window keeps nothing here.
+    #[test]
+    fn a_watch_of_another_window_leaves_the_cursor_to_fade() {
+        const WID: u64 = 9_200_002;
+        let mut core = placed();
+        core.apply_command_base(OverlayCommand::PinAbove(WID), false, false);
+        crate::watched::hold(WID + 100, std::time::Duration::from_secs(30));
+        let idle = AGENT_CURSOR_IDLE_TIMEOUT.as_secs_f64();
+        let mut t = 0.0;
+        while t < idle + AGENT_CURSOR_FADE.as_secs_f64() + 0.05 {
+            core.tick_motion(0.05);
+            t += 0.05;
+        }
+        assert!(!core.is_revealed());
+        crate::watched::release(WID + 100);
+    }
+
     /// A held button is activity for as long as it is held; the timeout
     /// then counts from the release, like any other motion.
     #[test]
@@ -3761,7 +3830,9 @@ mod plain_cursor_tests {
             paint_cursor(&mut pixmap, cursor, 0.0, 0.0, None, 1.0);
             let (tx, ty) = crate::pointer_for_anchor(cursor.pos.0, cursor.pos.1, cursor.heading);
             let (bx, by) = crate::cursor_pose::BODY_OFFSET_PT;
-            let (x, y) = (tx + bx - 9.0, ty + by + 2.0);
+            // 9 pt left of and 2 pt below the body on the 42-point cursor; scaled with it.
+            let at_42 = f64::from(crate::theme::DISPLAY_SIZE) / 42.0;
+            let (x, y) = (tx + bx - 9.0 * at_42, ty + by + 2.0 * at_42);
             pixmap
                 .pixel(x.round() as u32, y.round() as u32)
                 .unwrap()
@@ -3824,7 +3895,17 @@ mod plain_cursor_tests {
         cursor.tick_motion(cursor.trajectory.as_ref().unwrap().arrival_t * 0.5);
         assert!(halo_probe(&mut cursor) > 0, "halo mid-drag");
         play(&mut cursor);
-        assert_eq!(halo_probe(&mut cursor), resting, "halo at the drop point");
+        // At the drop the halo is there, about as strong as at rest, not left behind. Not equal: the probe pixel
+        // is placed without the arrow's turn and float, so on the Agent Watch fork's smaller cursor the two
+        // readings differ by a few units either way (8 at rest and 5 here at 30 points, 5 and 8 at 33); the
+        // 42-point one read 2 at both.
+        let dropped = halo_probe(&mut cursor);
+        assert!(
+            dropped > 0 && dropped.abs_diff(resting) <= resting.max(dropped) / 2,
+            "halo at the drop point: {dropped} vs {resting}"
+        );
+        // The cursor rests at the drop point from here on.
+        let resting = dropped;
 
         // Scroll and typing keep it.
         cursor.apply_command_base(
@@ -3851,12 +3932,16 @@ mod plain_cursor_tests {
     }
 
     #[test]
-    fn each_session_cursor_gets_its_own_halo_colour() {
+    fn session_cursors_halo_in_blue_or_orange() {
+        // Agent Watch fork: two cursor colours, not one per session.
         let colours: std::collections::HashSet<_> = ["default", "agent-1", "agent-2", "agent-3"]
             .into_iter()
             .map(|id| crate::cursor_pose::halo_rgb(None, id))
             .collect();
-        assert_eq!(colours.len(), 4);
+        let rgb = |[r, g, b, _]: [u8; 4]| [r, g, b];
+        let expected: std::collections::HashSet<_> =
+            [rgb(crate::DEFAULT_CURSOR_FILL), rgb(crate::theme::SECOND_CURSOR_FILL)].into_iter().collect();
+        assert_eq!(colours, expected);
     }
 
     #[test]

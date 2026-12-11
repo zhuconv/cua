@@ -943,6 +943,8 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "set_window_frame"
         | "start_session"
         | "end_session"
+        | "hand_off"
+        | "claim_control"
         | "set_agent_cursor_enabled"
         | "set_agent_cursor_motion"
         | "set_agent_cursor_theme"

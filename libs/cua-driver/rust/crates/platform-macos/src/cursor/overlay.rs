@@ -545,12 +545,18 @@ fn apply_msg(map: &mut RenderMap, msg: OverlayMsg) -> Option<CursorKey> {
 
 /// Initialise global overlay state (call once, before run_on_main_thread).
 pub fn init(cfg: CursorConfig) {
+    // The read-only cursor feed replays this overlay's commands with the same
+    // cursor config; see `send_command`.
+    cursor_overlay::feed::start(cfg.clone());
     static INITIALIZED: OnceLock<()> = OnceLock::new();
     INITIALIZED.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel(4096);
         CMD_TX
             .set(tx)
             .expect("cursor overlay sender is initialized exactly once");
+        // A person starting, renewing or ending a watch (`human_watch`) wakes
+        // the parked loop and puts the overlay back above the watched window.
+        cursor_overlay::watched::set_waker(request_repin);
         *CMD_RX_CELL.lock().unwrap() = Some(rx);
         *ARRIVAL_TX.lock().unwrap() = Some(HashMap::new());
         *RENDER.lock().unwrap() = Some(RenderMap::new(
@@ -618,12 +624,18 @@ pub(crate) fn draws_cursor(key: &str) -> bool {
 
 /// Send a keyed command from any thread (MCP tool, etc.).  Non-blocking; drops
 /// if the channel is full (old commands are less important than new ones).
+///
+/// Every command that reaches the renderer is also mirrored, without
+/// blocking, to the read-only cursor feed (`cursor_overlay::feed`), so a
+/// surface outside this process draws the same cursor.
 pub fn send_command(key: CursorKey, cmd: OverlayCommand) {
     if !draws_cursor(&key) {
         return;
     }
+    let msg = OverlayMsg::Cmd(KeyedOverlayCommand { key, cmd });
+    cursor_overlay::feed::mirror(&msg);
     if let Some(tx) = CMD_TX.get() {
-        let _ = tx.try_send(OverlayMsg::Cmd(KeyedOverlayCommand { key, cmd }));
+        let _ = tx.try_send(msg);
     }
 }
 
@@ -657,8 +669,10 @@ pub fn remove_cursor(key: CursorKey) {
     if key.is_empty() {
         return;
     }
+    let msg = OverlayMsg::Remove(key);
+    cursor_overlay::feed::mirror(&msg);
     if let Some(tx) = CMD_TX.get() {
-        let _ = tx.try_send(OverlayMsg::Remove(key));
+        let _ = tx.try_send(msg);
     }
 }
 
@@ -668,8 +682,10 @@ pub fn revive_cursor(key: CursorKey) {
     if key.is_empty() {
         return;
     }
+    let msg = OverlayMsg::Revive(key);
+    cursor_overlay::feed::mirror(&msg);
     if let Some(tx) = CMD_TX.get() {
-        let _ = tx.try_send(OverlayMsg::Revive(key));
+        let _ = tx.try_send(msg);
     }
 }
 
@@ -758,8 +774,10 @@ pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
 /// Fitts timing and highlight the target. `None` when the action has no
 /// element (pixel coordinates).
 pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
-    // Empty key is the explicit no-cursor sentinel → nothing to animate.
-    if key.is_empty() {
+    // Empty key is the explicit no-cursor sentinel, and a human-origin
+    // session draws no agent cursor: `send_command` drops its commands, so
+    // no arrival would ever come and the action would wait ARRIVAL_TIMEOUT.
+    if !draws_cursor(&key) {
         return;
     }
     // Seed a sentinel cursor on-screen so the MoveTo below glides instead of
@@ -1919,6 +1937,34 @@ mod tests {
             done.is_ok(),
             "animate_cursor_to waited for a render loop that is not running"
         );
+    }
+
+    /// A human-origin session (a viewer relaying a person's input) draws no
+    /// agent cursor, so its actions neither seed one nor wait for a glide that
+    /// the renderer, dropping the session's commands, would never finish.
+    #[test]
+    fn a_human_origin_action_waits_for_no_glide() {
+        use cua_driver_core::agent_cursor::{set_input_origin, InputOrigin};
+        init(CursorConfig {
+            enabled: true,
+            ..CursorConfig::default()
+        });
+        let key = "session-human-origin-glide";
+        set_input_origin(key, InputOrigin::Human);
+        runtime().block_on(animate_cursor_to(key.to_owned(), 240.0, 180.0));
+        let waiting = ARRIVAL_TX
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|map| map.contains_key(key));
+        let placed = RENDER
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|map| map.cursors.contains_key(key));
+        set_input_origin(key, InputOrigin::Agent);
+        assert!(!waiting, "a human-origin action registered a glide wait");
+        assert!(!placed, "a human-origin action seeded an agent cursor");
     }
 
     /// A cursor turned off with `set_agent_cursor_enabled(false)` after it was

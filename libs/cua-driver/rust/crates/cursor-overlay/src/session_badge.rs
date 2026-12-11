@@ -21,7 +21,8 @@ use tiny_skia::{
 pub const MAX_SESSION_LABEL_CHARS: usize = 28;
 pub const BADGE_MAX_WIDTH: f32 = 188.0;
 pub const BADGE_HEIGHT: f32 = 28.0;
-pub const BADGE_CURSOR_GAP: f32 = 25.0;
+/// 25 points from a 42-point cursor, scaled with the cursor (Agent Watch fork: 33 points).
+pub const BADGE_CURSOR_GAP: f32 = 25.0 * crate::theme::DISPLAY_SIZE / 42.0;
 pub const BADGE_CHIP_SIZE: f32 = 18.0;
 pub const BADGE_CHIP_GAP: f32 = 4.0;
 pub const BADGE_CHIP_GROUP_GAP: f32 = 7.0;

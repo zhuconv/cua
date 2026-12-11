@@ -1,0 +1,1035 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! Who operates a window an agent is working in: the agent, or the person
+//! watching it.
+//!
+//! A viewer that mirrors an agent's window can relay the person's own input
+//! to that window through the daemon, marked human-origin and run in the
+//! viewer's own session. This module keeps the resulting control state and
+//! the gate every agent call passes at the registry's dispatch boundary
+//! ([`ControlState::admit`]). The rules follow zenius' user-control
+//! semantics:
+//!
+//! * The person's first touch of a watched window ([`ControlState::touch`])
+//!   pauses the agent's *next* action on it for up to [`ASK_WINDOW`] while the
+//!   viewer asks whether they are taking over. The action already running is
+//!   never interrupted.
+//! * Taking over ([`ControlState::take`]: answering yes, or relaying any
+//!   input) refuses every later agent call on that window, and every call of
+//!   the agent sessions that were operating it, with [`USER_IN_CONTROL`].
+//!   Nothing is queued, and the refusal tells the agent not to retry or route
+//!   around it.
+//! * Letting the agent continue ([`ControlState::let_agent_continue`]), or
+//!   leaving the question unanswered, lets the paused action run.
+//! * The agent can hand the window to the person itself
+//!   ([`ControlState::hand_off`], with a message and a reason).
+//! * Handing back takes two steps: the person releases the window
+//!   ([`ControlState::release`]), then each agent session it stopped claims it
+//!   again ([`ControlState::claim`]). Nothing times out by itself.
+//! * Nothing the person does reaches the agent: their calls run in the
+//!   viewer's session, and refusals and claims name the window only.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+// Tokio's clock, so a paused test runtime drives the question's deadline.
+use tokio::time::Instant;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::protocol::ToolResult;
+use crate::tool::{Tool, ToolDef};
+
+/// Refusal code of an agent call stopped because the person holds the window.
+pub const USER_IN_CONTROL: &str = "user_in_control";
+
+/// How long the person's first touch pauses the agent's next action while the
+/// viewer asks whether they are taking over.
+pub const ASK_WINDOW: Duration = Duration::from_secs(10);
+
+/// Longest message an agent can leave the person with [`HandOffTool`].
+pub const MAX_MESSAGE_CHARS: usize = 500;
+
+/// Sessions whose last window is remembered, so a takeover knows whom it
+/// stops; the oldest is forgotten first.
+const MAX_TRACKED_SESSIONS: usize = 512;
+
+/// Tools an agent may still call while the person holds its window: they
+/// neither act on a window nor show one.
+const ALWAYS_ALLOWED: &[&str] = &[
+    "claim_control",
+    "hand_off",
+    "start_session",
+    "get_session",
+    "list_sessions",
+    "end_session",
+    "get_config",
+    "get_guide",
+    "check_permissions",
+    "check_for_update",
+    "health_report",
+    "get_screen_size",
+    "get_agent_cursor_state",
+    "set_agent_cursor_badge",
+    "set_agent_cursor_enabled",
+    "set_agent_cursor_motion",
+    "set_agent_cursor_theme",
+    "list_apps",
+    "list_windows",
+];
+
+/// The process-wide control state the registry gate and the daemon share.
+pub static CONTROL: LazyLock<ControlState> = LazyLock::new(ControlState::new);
+
+/// One window: the process that owns it and its window id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WindowRef {
+    pub pid: i64,
+    pub window_id: u64,
+}
+
+/// Why an agent hands a window to the person (zenius' four reasons).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandOffReason {
+    /// A password, code or passkey the agent was not given.
+    SignIn,
+    /// Paying, or sharing beyond the user's own accounts.
+    Irreversible,
+    /// A CAPTCHA or another check that a human is present.
+    HumanCheck,
+    /// Any other step only the person can do.
+    Other,
+}
+
+impl HandOffReason {
+    pub const NAMES: [&'static str; 4] = ["sign_in", "irreversible", "human_check", "other"];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "sign_in" => Some(Self::SignIn),
+            "irreversible" => Some(Self::Irreversible),
+            "human_check" => Some(Self::HumanCheck),
+            "other" => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+/// Why an agent call was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// The person took the window over.
+    ManualTakeover,
+    /// The agent handed the window to the person and they still have it.
+    HandedOff,
+    /// The person handed the window back; the session has not claimed it yet.
+    HandedBack,
+}
+
+impl StopReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ManualTakeover => "manual_takeover",
+            Self::HandedOff => "handed_off",
+            Self::HandedBack => "handed_back",
+        }
+    }
+}
+
+/// An agent call the person's hold refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stop {
+    pub reason: StopReason,
+    pub window: WindowRef,
+}
+
+impl Stop {
+    /// The refusal the agent sees. It names the window, never what the person
+    /// did there.
+    pub fn into_result(self, public_label: Option<&str>) -> ToolResult {
+        let WindowRef { pid, window_id } = self.window;
+        let claim = match public_label {
+            Some(label) => format!("call claim_control with session '{label}'"),
+            None => "call claim_control".to_owned(),
+        };
+        let message = match self.reason {
+            StopReason::ManualTakeover => format!(
+                "The person watching you took control of window {window_id} (pid {pid}). Stop here: \
+                 do not retry, and do not reach the window another way. Tell the user you are \
+                 waiting for them; once they hand it back, {claim}, then read the window again."
+            ),
+            StopReason::HandedOff => format!(
+                "You handed window {window_id} (pid {pid}) to the person watching you. Wait for \
+                 them and do not act on it. Once they hand it back, {claim}, then read the window \
+                 again."
+            ),
+            StopReason::HandedBack => format!(
+                "The person handed window {window_id} (pid {pid}) back. {} once, then read the \
+                 window again before acting: it may have changed while they had it.",
+                capitalize(&claim)
+            ),
+        };
+        ToolResult::error(message.clone()).with_structured(json!({
+            "status": "refused",
+            "code": USER_IN_CONTROL,
+            "reason": self.reason.as_str(),
+            "pid": pid,
+            "window_id": window_id,
+            "refusal": { "code": USER_IN_CONTROL, "message": message },
+        }))
+    }
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Holder {
+    /// The person touched the window; the agent's next action waits for their
+    /// answer until `until`.
+    Asking { until: Instant },
+    /// The person took the window over.
+    Person,
+    /// The agent handed the window to the person.
+    HandedOff {
+        message: String,
+        reason: HandOffReason,
+    },
+    /// The person handed the window back; each stopped session must claim it.
+    Released,
+}
+
+struct Held {
+    window: WindowRef,
+    holder: Holder,
+    /// Agent sessions (cursor keys) this hold stops until each claims again.
+    sessions: BTreeSet<String>,
+    since_ms: u64,
+}
+
+impl Held {
+    fn covers(&self, target: Target) -> bool {
+        target.pid == self.window.pid
+            && target
+                .window_id
+                .map_or(true, |window_id| window_id == self.window.window_id)
+    }
+
+    fn view(&self, now: Instant) -> HeldView {
+        let (state, message, reason, asks_until_ms) = match &self.holder {
+            Holder::Asking { until } => (
+                "asking",
+                None,
+                None,
+                Some(
+                    unix_ms()
+                        .saturating_add(until.saturating_duration_since(now).as_millis() as u64),
+                ),
+            ),
+            Holder::Person => ("person", None, None, None),
+            Holder::HandedOff { message, reason } => {
+                ("handed_off", Some(message.clone()), Some(*reason), None)
+            }
+            Holder::Released => ("released", None, None, None),
+        };
+        HeldView {
+            pid: self.window.pid,
+            window_id: self.window.window_id,
+            state,
+            message,
+            reason,
+            agents: self.sessions.len(),
+            since_ms: self.since_ms,
+            asks_until_ms,
+        }
+    }
+}
+
+/// A held window as the viewer sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HeldView {
+    pub pid: i64,
+    pub window_id: u64,
+    /// `asking`, `person`, `handed_off` or `released`.
+    pub state: &'static str,
+    /// The agent's hand-off message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<HandOffReason>,
+    /// Agent sessions this hold stops.
+    pub agents: usize,
+    /// When the current holder began, Unix milliseconds.
+    pub since_ms: u64,
+    /// When an unanswered question lets the agent continue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asks_until_ms: Option<u64>,
+}
+
+/// The window a call names: a pid, and a window id when it has one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Target {
+    pid: i64,
+    window_id: Option<u64>,
+}
+
+fn target_of(args: &Value) -> Option<Target> {
+    let pid = args.get("pid").and_then(Value::as_i64)?;
+    let window_id = args.get("window_id").and_then(Value::as_u64);
+    Some(Target { pid, window_id })
+}
+
+/// The session a call belongs to, as its agent cursor is keyed: the stamped
+/// `session`, else the trusted `_session_id`.
+pub fn session_key(args: &Value) -> Option<&str> {
+    ["session", "_session_id"].into_iter().find_map(|key| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    })
+}
+
+#[derive(Default)]
+struct Control {
+    held: Vec<Held>,
+    /// Where each agent session last acted, and when (a counter).
+    last_window: HashMap<String, (WindowRef, u64)>,
+    clock: u64,
+}
+
+impl Control {
+    /// Drop questions nobody answered in time: the agent goes on.
+    fn settle(&mut self, now: Instant) -> bool {
+        let before = self.held.len();
+        self.held
+            .retain(|held| !matches!(held.holder, Holder::Asking { until } if until <= now));
+        self.held.len() != before
+    }
+
+    fn stopping(&self, session: Option<&str>, target: Option<Target>) -> Option<&Held> {
+        self.held.iter().find(|held| {
+            session.is_some_and(|session| held.sessions.contains(session))
+                || (!matches!(held.holder, Holder::Released)
+                    && target.is_some_and(|target| held.covers(target)))
+        })
+    }
+
+    fn note(&mut self, session: &str, window: WindowRef) {
+        self.clock += 1;
+        self.last_window
+            .insert(session.to_owned(), (window, self.clock));
+        if self.last_window.len() > MAX_TRACKED_SESSIONS {
+            if let Some(oldest) = self
+                .last_window
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(session, _)| session.clone())
+            {
+                self.last_window.remove(&oldest);
+            }
+        }
+    }
+
+    fn sessions_at(&self, window: WindowRef) -> BTreeSet<String> {
+        self.last_window
+            .iter()
+            .filter(|(_, (last, _))| *last == window)
+            .map(|(session, _)| session.clone())
+            .collect()
+    }
+
+    fn held_mut(&mut self, window: WindowRef) -> Option<&mut Held> {
+        self.held.iter_mut().find(|held| held.window == window)
+    }
+
+    fn hold(&mut self, window: WindowRef, holder: Holder) -> &mut Held {
+        if let Some(index) = self.held.iter().position(|held| held.window == window) {
+            return &mut self.held[index];
+        }
+        let sessions = self.sessions_at(window);
+        self.held.push(Held {
+            window,
+            holder,
+            sessions,
+            since_ms: unix_ms(),
+        });
+        self.held.last_mut().expect("just pushed")
+    }
+}
+
+/// Control state of every window a person holds. See the module docs.
+pub struct ControlState {
+    inner: Mutex<Control>,
+    changes: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for ControlState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ControlState {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(Control::default()),
+            changes: tokio::sync::watch::channel(0).0,
+        }
+    }
+
+    fn changed(&self) {
+        self.changes
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Control> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The gate for one agent call. Waits while the person is being asked
+    /// whether they are taking over the call's window, then admits the call or
+    /// stops it. An admitted call that names a window records it as where its
+    /// session works.
+    pub async fn admit(&self, tool: &str, session: Option<&str>, args: &Value) -> Result<(), Stop> {
+        if ALWAYS_ALLOWED.contains(&tool) {
+            return Ok(());
+        }
+        let target = target_of(args);
+        let mut changes = self.changes.subscribe();
+        loop {
+            let (until, settled) = {
+                let mut control = self.lock();
+                let settled = control.settle(Instant::now());
+                let until = match control.stopping(session, target) {
+                    None => {
+                        if let (
+                            Some(session),
+                            Some(Target {
+                                pid,
+                                window_id: Some(window_id),
+                            }),
+                        ) = (session, target)
+                        {
+                            control.note(session, WindowRef { pid, window_id });
+                        }
+                        None
+                    }
+                    Some(held) => match &held.holder {
+                        Holder::Asking { until } => Some(*until),
+                        Holder::Person => {
+                            return Err(Stop {
+                                reason: StopReason::ManualTakeover,
+                                window: held.window,
+                            })
+                        }
+                        Holder::HandedOff { .. } => {
+                            return Err(Stop {
+                                reason: StopReason::HandedOff,
+                                window: held.window,
+                            })
+                        }
+                        Holder::Released => {
+                            return Err(Stop {
+                                reason: StopReason::HandedBack,
+                                window: held.window,
+                            })
+                        }
+                    },
+                };
+                (until, settled)
+            };
+            if settled {
+                self.changed();
+            }
+            let Some(until) = until else {
+                return Ok(());
+            };
+            let _ = tokio::time::timeout_at(until, changes.changed()).await;
+        }
+    }
+
+    /// The person touched `window` in the viewer without operating it yet:
+    /// the agent's next action on it waits for their answer.
+    pub fn touch(&self, window: WindowRef) -> HeldView {
+        let now = Instant::now();
+        let view = {
+            let mut control = self.lock();
+            control.settle(now);
+            let until = now + ASK_WINDOW;
+            let held = control.hold(window, Holder::Asking { until });
+            if held.holder == Holder::Released {
+                held.holder = Holder::Asking { until };
+                held.since_ms = unix_ms();
+            }
+            held.view(now)
+        };
+        self.changed();
+        view
+    }
+
+    /// The person takes `window` over: they answered yes, or operate it.
+    pub fn take(&self, window: WindowRef) -> HeldView {
+        let now = Instant::now();
+        let view = {
+            let mut control = self.lock();
+            control.settle(now);
+            let held = control.hold(window, Holder::Person);
+            if matches!(held.holder, Holder::Asking { .. } | Holder::Released) {
+                held.holder = Holder::Person;
+                held.since_ms = unix_ms();
+            }
+            held.view(now)
+        };
+        self.changed();
+        view
+    }
+
+    /// The person answered that the agent may go on: the paused action runs.
+    /// Only a pending question can be answered this way.
+    pub fn let_agent_continue(&self, window: WindowRef) -> Result<(), &'static str> {
+        {
+            let mut control = self.lock();
+            control.settle(Instant::now());
+            let asking = match control.held.iter().find(|held| held.window == window) {
+                None => return Ok(()),
+                Some(held) => matches!(held.holder, Holder::Asking { .. }),
+            };
+            if !asking {
+                return Err("the person holds this window; hand it back instead");
+            }
+            control.held.retain(|held| held.window != window);
+        }
+        self.changed();
+        Ok(())
+    }
+
+    /// The person hands `window` back. Sessions it stopped must claim it;
+    /// with none, the window is simply free again.
+    pub fn release(&self, window: WindowRef) -> Option<HeldView> {
+        let now = Instant::now();
+        let view = {
+            let mut control = self.lock();
+            control.settle(now);
+            let held = control.held_mut(window)?;
+            if held.sessions.is_empty() {
+                control.held.retain(|held| held.window != window);
+                None
+            } else {
+                held.holder = Holder::Released;
+                held.since_ms = unix_ms();
+                Some(held.view(now))
+            }
+        };
+        self.changed();
+        view
+    }
+
+    /// The person's viewer went away while `window` was theirs. A question
+    /// left open lets the agent go on, as when nobody answers; a window they
+    /// held is handed back, so the agents it stopped still claim it first.
+    pub fn person_left(&self, window: WindowRef) {
+        {
+            let mut control = self.lock();
+            control.settle(Instant::now());
+            let Some(held) = control.held_mut(window) else {
+                return;
+            };
+            let keep = match held.holder {
+                Holder::Released => return,
+                Holder::Asking { .. } => false,
+                Holder::Person | Holder::HandedOff { .. } => !held.sessions.is_empty(),
+            };
+            if keep {
+                held.holder = Holder::Released;
+                held.since_ms = unix_ms();
+            } else {
+                control.held.retain(|held| held.window != window);
+            }
+        }
+        self.changed();
+    }
+
+    /// An agent session hands `window` to the person with a message.
+    pub fn hand_off(
+        &self,
+        session: &str,
+        window: WindowRef,
+        message: String,
+        reason: HandOffReason,
+    ) -> HeldView {
+        let now = Instant::now();
+        let view = {
+            let mut control = self.lock();
+            control.settle(now);
+            let holder = Holder::HandedOff { message, reason };
+            let held = control.hold(window, holder.clone());
+            held.holder = holder;
+            held.since_ms = unix_ms();
+            held.sessions.insert(session.to_owned());
+            held.view(now)
+        };
+        self.changed();
+        view
+    }
+
+    /// An agent session takes back every window the person handed back to it.
+    /// Refused, and nothing claimed, while the person still holds any of them.
+    pub fn claim(&self, session: &str) -> Result<Vec<WindowRef>, Stop> {
+        let claimed = {
+            let mut control = self.lock();
+            control.settle(Instant::now());
+            if let Some(held) = control
+                .held
+                .iter()
+                .find(|held| held.sessions.contains(session) && held.holder != Holder::Released)
+            {
+                let reason = match held.holder {
+                    Holder::HandedOff { .. } => StopReason::HandedOff,
+                    _ => StopReason::ManualTakeover,
+                };
+                return Err(Stop {
+                    reason,
+                    window: held.window,
+                });
+            }
+            let mut claimed = Vec::new();
+            for held in &mut control.held {
+                if held.sessions.remove(session) {
+                    claimed.push(held.window);
+                }
+            }
+            control
+                .held
+                .retain(|held| !(held.holder == Holder::Released && held.sessions.is_empty()));
+            claimed
+        };
+        self.changed();
+        Ok(claimed)
+    }
+
+    /// A session ended for good: nothing waits for it to claim.
+    pub fn forget_session(&self, session: &str) {
+        {
+            let mut control = self.lock();
+            control.last_window.remove(session);
+            for held in &mut control.held {
+                held.sessions.remove(session);
+            }
+            control
+                .held
+                .retain(|held| !(held.holder == Holder::Released && held.sessions.is_empty()));
+        }
+        self.changed();
+    }
+
+    /// The window `session` last acted on.
+    pub fn last_window(&self, session: &str) -> Option<WindowRef> {
+        self.lock()
+            .last_window
+            .get(session)
+            .map(|(window, _)| *window)
+    }
+
+    /// Every held window, for the viewer.
+    pub fn views(&self) -> Vec<HeldView> {
+        let now = Instant::now();
+        let mut control = self.lock();
+        control.settle(now);
+        control.held.iter().map(|held| held.view(now)).collect()
+    }
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// The public label a stamped call carries, for messages.
+fn public_label(args: &Value) -> Option<&str> {
+    args.get("_public_session_label")
+        .and_then(Value::as_str)
+        .filter(|label| !label.is_empty())
+}
+
+/// `hand_off`: the agent gives its window to the person for a step only they
+/// can do.
+pub struct HandOffTool;
+
+static HAND_OFF_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+
+#[async_trait]
+impl Tool for HandOffTool {
+    fn def(&self) -> &ToolDef {
+        HAND_OFF_DEF.get_or_init(|| ToolDef {
+            name: "hand_off".into(),
+            description: "Hand the window you are operating to the person watching you, for a \
+                step only they can do: signing in with a password, code or passkey you were not \
+                given (`sign_in`), paying or sharing beyond the user's own accounts \
+                (`irreversible`), a CAPTCHA or other human check (`human_check`), or another \
+                manual step (`other`). `message` tells them exactly what to do; their viewer shows \
+                it until they hand the window back. Until then every call of this session, and \
+                every call on that window, is refused with `user_in_control`. Tell the user what \
+                to do and wait; after they hand it back, call `claim_control`, then read the \
+                window again. Never guess credentials or work around the step instead. The window \
+                is the one this session last used unless you pass pid and window_id."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["message", "reason"],
+                "properties": {
+                    "message": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_MESSAGE_CHARS,
+                        "description": "What the person should do, in one or two sentences."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "enum": HandOffReason::NAMES,
+                        "description": "sign_in, irreversible, human_check or other."
+                    },
+                    "pid": { "type": "integer", "description": "Owner of the window to hand over." },
+                    "window_id": { "type": "integer", "description": "The window to hand over." },
+                    "session": { "type": "string", "description": "Your session label." }
+                }
+            }),
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        })
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        let Some(session) = session_key(&args) else {
+            return ToolResult::error("hand_off needs a session.");
+        };
+        let message = args
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if message.is_empty() || message.chars().count() > MAX_MESSAGE_CHARS {
+            return ToolResult::error(format!(
+                "hand_off.message must say what the person should do, in 1 to {MAX_MESSAGE_CHARS} characters."
+            ))
+            .with_structured(json!({ "code": "invalid_arguments" }));
+        }
+        let Some(reason) = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .and_then(HandOffReason::parse)
+        else {
+            return ToolResult::error(
+                "hand_off.reason must be sign_in, irreversible, human_check or other.",
+            )
+            .with_structured(json!({ "code": "invalid_arguments" }));
+        };
+        let named = match (
+            args.get("pid").and_then(Value::as_i64),
+            args.get("window_id").and_then(Value::as_u64),
+        ) {
+            (Some(pid), Some(window_id)) => Some(WindowRef { pid, window_id }),
+            (None, None) => None,
+            _ => {
+                return ToolResult::error("hand_off needs both pid and window_id, or neither.")
+                    .with_structured(json!({ "code": "invalid_arguments" }))
+            }
+        };
+        let Some(window) = named.or_else(|| CONTROL.last_window(session)) else {
+            return ToolResult::error(
+                "hand_off needs pid and window_id: this session has not used a window yet.",
+            )
+            .with_structured(json!({ "code": "invalid_arguments" }));
+        };
+        CONTROL.hand_off(session, window, message.to_owned(), reason);
+        ToolResult::text(format!(
+            "Handed window {} (pid {}) to the person watching. Tell the user what to do and wait; \
+             after they hand it back, call claim_control, then read the window again.",
+            window.window_id, window.pid
+        ))
+        .with_structured(json!({
+            "handed_off": true,
+            "pid": window.pid,
+            "window_id": window.window_id,
+            "reason": reason,
+        }))
+    }
+}
+
+/// `claim_control`: an agent session resumes the windows the person handed
+/// back to it.
+pub struct ClaimControlTool;
+
+static CLAIM_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+
+#[async_trait]
+impl Tool for ClaimControlTool {
+    fn def(&self) -> &ToolDef {
+        CLAIM_DEF.get_or_init(|| ToolDef {
+            name: "claim_control".into(),
+            description: "Resume operating the windows the person watching you held, after they \
+                handed them back. Call it once a call was refused with `user_in_control` reason \
+                `handed_back`, or after a `hand_off` once the user says they are done. It is \
+                refused with `user_in_control` while the person still holds a window. After \
+                claiming, read the window again before acting: element tokens, captures and \
+                screenshots from before are stale."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "session": { "type": "string", "description": "Your session label." }
+                }
+            }),
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        })
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        let Some(session) = session_key(&args) else {
+            return ToolResult::error("claim_control needs a session.");
+        };
+        match CONTROL.claim(session) {
+            Ok(windows) => {
+                let text = if windows.is_empty() {
+                    "Nothing to claim: the person holds no window of this session.".to_owned()
+                } else {
+                    "Claimed. Read each window again before acting.".to_owned()
+                };
+                ToolResult::text(text).with_structured(json!({
+                    "claimed": true,
+                    "windows": windows,
+                }))
+            }
+            Err(stop) => stop.into_result(public_label(&args)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: WindowRef = WindowRef {
+        pid: 41,
+        window_id: 7,
+    };
+    const OTHER: WindowRef = WindowRef {
+        pid: 41,
+        window_id: 8,
+    };
+
+    fn at(window: WindowRef) -> Value {
+        json!({ "pid": window.pid, "window_id": window.window_id })
+    }
+
+    async fn act(state: &ControlState, session: &str, window: WindowRef) -> Result<(), Stop> {
+        state.admit("click", Some(session), &at(window)).await
+    }
+
+    #[tokio::test]
+    async fn a_takeover_stops_the_sessions_that_were_operating_the_window_and_its_other_callers() {
+        let state = ControlState::new();
+        act(&state, "agent", W).await.unwrap();
+        act(&state, "elsewhere", OTHER).await.unwrap();
+        state.take(W);
+
+        let stop = act(&state, "agent", OTHER).await.unwrap_err();
+        assert_eq!(stop.reason, StopReason::ManualTakeover);
+        assert_eq!(stop.window, W);
+        // Another session cannot reach the window either, by id or by pid alone...
+        assert!(act(&state, "newcomer", W).await.is_err());
+        assert!(state
+            .admit("press_key", Some("newcomer"), &json!({"pid": 41}))
+            .await
+            .is_err());
+        // ...but keeps working on its own window, and the agent may still look itself up.
+        act(&state, "elsewhere", OTHER).await.unwrap();
+        state
+            .admit("get_session", Some("agent"), &json!({}))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_viewer_that_goes_away_hands_back_what_its_person_held() {
+        let state = ControlState::new();
+        act(&state, "agent", W).await.unwrap();
+        act(&state, "other", OTHER).await.unwrap();
+        state.take(W);
+        state.touch(OTHER);
+
+        state.person_left(W);
+        state.person_left(OTHER);
+        // The held window waits for its agent's claim; the open question is dropped.
+        assert_eq!(
+            act(&state, "agent", W).await.unwrap_err().reason,
+            StopReason::HandedBack
+        );
+        act(&state, "other", OTHER).await.unwrap();
+        assert_eq!(state.claim("agent").unwrap(), vec![W]);
+        assert!(state.views().is_empty());
+
+        // A window held with no agent behind it is simply free again.
+        state.take(OTHER);
+        state.claim("other").unwrap_err();
+        state.forget_session("other");
+        state.person_left(OTHER);
+        assert!(state.views().is_empty());
+    }
+
+    #[tokio::test]
+    async fn handing_back_takes_the_person_s_release_and_then_the_agent_s_claim() {
+        let state = ControlState::new();
+        act(&state, "agent", W).await.unwrap();
+        state.take(W);
+        assert_eq!(
+            state.claim("agent").unwrap_err().reason,
+            StopReason::ManualTakeover,
+            "no claim while the person holds the window"
+        );
+
+        state.release(W).expect("the agent still has to claim");
+        assert_eq!(
+            act(&state, "agent", W).await.unwrap_err().reason,
+            StopReason::HandedBack
+        );
+        // A session the hold never stopped may use the released window.
+        act(&state, "newcomer", W).await.unwrap();
+
+        assert_eq!(state.claim("agent").unwrap(), vec![W]);
+        act(&state, "agent", W).await.unwrap();
+        assert!(state.views().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_touch_pauses_the_next_action_until_the_person_answers() {
+        let state = std::sync::Arc::new(ControlState::new());
+        act(&state, "agent", W).await.unwrap();
+        state.touch(W);
+
+        let waiting = tokio::spawn({
+            let state = state.clone();
+            async move { act(&state, "agent", W).await }
+        });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            !waiting.is_finished(),
+            "the next action waits for the answer"
+        );
+        state.take(W);
+        assert_eq!(
+            waiting.await.unwrap().unwrap_err().reason,
+            StopReason::ManualTakeover
+        );
+
+        // Answering "go on" lets the paused action run.
+        state.release(W);
+        state.claim("agent").unwrap();
+        state.touch(W);
+        let waiting = tokio::spawn({
+            let state = state.clone();
+            async move { act(&state, "agent", W).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        state.let_agent_continue(W).unwrap();
+        waiting.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_question_lets_the_agent_go_on_after_the_wait() {
+        let state = ControlState::new();
+        act(&state, "agent", W).await.unwrap();
+        state.touch(W);
+        let started = tokio::time::Instant::now();
+        act(&state, "agent", W).await.unwrap();
+        assert!(started.elapsed() >= ASK_WINDOW);
+        assert!(state.views().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_hand_off_holds_the_window_with_the_message_until_handed_back_and_claimed() {
+        let state = ControlState::new();
+        act(&state, "agent", W).await.unwrap();
+        let view = state.hand_off(
+            "agent",
+            W,
+            "Sign in with your password, then press Hand back.".into(),
+            HandOffReason::SignIn,
+        );
+        assert_eq!(view.state, "handed_off");
+        assert_eq!(view.reason, Some(HandOffReason::SignIn));
+        assert_eq!(
+            act(&state, "agent", W).await.unwrap_err().reason,
+            StopReason::HandedOff
+        );
+        assert_eq!(
+            state.claim("agent").unwrap_err().reason,
+            StopReason::HandedOff
+        );
+        // The person operating the window keeps the agent's message on show.
+        assert_eq!(state.take(W).state, "handed_off");
+
+        state.release(W);
+        assert_eq!(state.claim("agent").unwrap(), vec![W]);
+        act(&state, "agent", W).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_release_with_nobody_to_claim_frees_the_window() {
+        let state = ControlState::new();
+        state.take(W);
+        assert!(act(&state, "newcomer", W).await.is_err());
+        assert!(state.release(W).is_none());
+        act(&state, "newcomer", W).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ended_session_is_not_waited_for() {
+        let state = ControlState::new();
+        act(&state, "agent", W).await.unwrap();
+        state.take(W);
+        state.release(W);
+        state.forget_session("agent");
+        assert!(state.views().is_empty());
+        act(&state, "agent", W).await.unwrap();
+    }
+
+    #[test]
+    fn the_refusal_names_the_window_and_the_way_back_but_nothing_the_person_did() {
+        let result = Stop {
+            reason: StopReason::HandedBack,
+            window: W,
+        }
+        .into_result(Some("fill-form-2"));
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.clone().unwrap();
+        assert_eq!(structured["code"], USER_IN_CONTROL);
+        assert_eq!(structured["reason"], "handed_back");
+        assert_eq!(structured["window_id"], 7);
+        let text = serde_json::to_string(&result).unwrap();
+        assert!(
+            text.contains("claim_control with session 'fill-form-2'"),
+            "{text}"
+        );
+    }
+}

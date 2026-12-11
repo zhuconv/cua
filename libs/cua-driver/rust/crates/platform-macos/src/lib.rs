@@ -69,6 +69,9 @@ pub mod security_prompt;
 pub mod session;
 #[cfg(target_os = "macos")]
 pub mod session_resources;
+
+/// Keep the windows an agent works in from being judged fully covered (opt-in per MCP session).
+pub mod keep_visible;
 #[cfg(all(test, target_os = "macos"))]
 mod step_latency_bench;
 #[cfg(target_os = "macos")]

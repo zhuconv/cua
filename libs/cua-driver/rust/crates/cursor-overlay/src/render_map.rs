@@ -262,6 +262,22 @@ impl<S: RenderEntry, P> RenderMap<S, P> {
         self.cursors.get_mut(key)
     }
 
+    /// Agent Watch fork: a session's cursor takes its colour the first time it is on screen, the one the
+    /// sessions already shown hold least (blue, then orange). A cursor that never shows, as an implicit MCP
+    /// session's, takes none: when colours were given at creation, such a cursor held orange and the next two
+    /// agents both came out blue (12-10).
+    fn assign_shown_fills(&self) {
+        for (key, cursor) in &self.cursors {
+            let core = cursor.core();
+            if key != DEFAULT_CURSOR_KEY && core.placed && core.cfg.enabled {
+                crate::theme::assign_session_fill(
+                    key,
+                    self.cursors.keys().map(String::as_str).filter(|other| *other != key.as_str()),
+                );
+            }
+        }
+    }
+
     /// `key`'s cursor, or the `"default"` cursor when the session has not
     /// created its own yet.
     pub fn cursor_or_default(&self, key: &str) -> Option<&S> {
@@ -326,6 +342,7 @@ impl<S: RenderEntry, P> RenderMap<S, P> {
             return MsgOutcome::Dropped(key);
         };
         let dirty = cursor.apply_command(cmd);
+        self.assign_shown_fills();
         self.last_active = Some(key.clone());
         MsgOutcome::Applied { key, dirty }
     }
@@ -336,6 +353,7 @@ impl<S: RenderEntry, P> RenderMap<S, P> {
             return MsgOutcome::Ignored;
         }
         let existed = self.cursors.shift_remove(&key).is_some();
+        crate::theme::release_session_fill(&key);
         if self.last_active.as_deref() == Some(key.as_str()) {
             self.last_active = None;
         }
@@ -372,11 +390,13 @@ impl<S: RenderEntry, P> RenderMap<S, P> {
         }
         core.pos = seed_position(target_x, target_y, frame);
         core.placed = true;
+        self.assign_shown_fills();
         true
     }
 
     /// Advance every cursor; returns the keys whose planned path just ended.
     pub fn tick_all(&mut self, dt: f64) -> Vec<CursorKey> {
+        self.assign_shown_fills();
         update_peer_presence(self.cursors.values_mut().map(S::core_mut));
         let mut arrived = Vec::new();
         for (key, cursor) in self.cursors.iter_mut() {
@@ -465,6 +485,23 @@ mod tests {
             {
                 break;
             }
+        }
+    }
+
+    #[test]
+    fn a_session_takes_its_colour_when_its_cursor_first_shows() {
+        // A cursor that never shows (an implicit MCP session's) holds no colour, so the two agents shown after
+        // it are blue and orange, not blue and blue (12-10). The overlay seeds a new cursor, then moves it.
+        let mut map = map();
+        let _ = map.cursor_mut("fill-map-hidden");
+        for (key, x) in [("fill-map-first", 10.0), ("fill-map-second", 20.0)] {
+            map.seed_start_if_unplaced(key, x, x, None);
+            map.apply_msg(move_msg(key, x, x));
+        }
+        assert_eq!(crate::session_fill_rgba("fill-map-first"), crate::theme::DEFAULT_CURSOR_FILL);
+        assert_eq!(crate::session_fill_rgba("fill-map-second"), crate::theme::SECOND_CURSOR_FILL);
+        for key in ["fill-map-hidden", "fill-map-first", "fill-map-second"] {
+            map.remove(key.into());
         }
     }
 

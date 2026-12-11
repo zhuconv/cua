@@ -1497,6 +1497,13 @@ impl ToolRegistry {
         let session_end_hook =
             crate::session::register_scoped_session_end_hook(move |session_id| {
                 crate::agent_cursor::forget_input_origin(session_id);
+                // A session paused by the idle sweep still has to claim a
+                // window the person handed back; one that ended does not.
+                if crate::session::session_end_reason(session_id)
+                    != Some(crate::session::SessionEndReason::IdleTimeout)
+                {
+                    crate::human_control::CONTROL.forget_session(session_id);
+                }
                 // An idle sweep only pauses a session: the same label can be
                 // started again and still owns what it launched. A later
                 // terminal end reruns this hook and drops it.
@@ -1743,6 +1750,8 @@ impl ToolRegistry {
         self.register(Box::new(GetSessionTool));
         self.register(Box::new(ListSessionsTool));
         self.register(Box::new(EndSessionTool));
+        self.register(Box::new(crate::human_control::HandOffTool));
+        self.register(Box::new(crate::human_control::ClaimControlTool));
         self.register(Box::new(crate::guide::GetGuideTool));
         self.register_batch_tools();
     }
@@ -2253,6 +2262,25 @@ impl ToolRegistry {
                     restore_public_runtime_result(&mut result, runtime_prefix);
                     return result;
                 }
+            }
+        }
+
+        // The person watching an agent's window can take it over or be handed
+        // it (see `human_control`). Every agent call, nested steps included,
+        // passes this gate; it waits while the person is being asked and stops
+        // the call once they hold the window. Their own relayed input does not.
+        if evidence.input_origin != Some(crate::agent_cursor::InputOrigin::Human) {
+            if let Err(stop) = crate::human_control::CONTROL
+                .admit(
+                    resolved_name,
+                    crate::human_control::session_key(&args),
+                    &args,
+                )
+                .await
+            {
+                let mut result = stop.into_result(identity.public_label());
+                restore_public_runtime_result(&mut result, runtime_prefix);
+                return result;
             }
         }
 
@@ -6054,6 +6082,104 @@ resources:
         // Ending the session forgets its origin.
         crate::session::end_session(&human);
         assert!(!overlay_suppressed(&human));
+    }
+
+    /// A person holding a window stops an agent's call on it at the registry
+    /// boundary, before the platform tool runs, with the way back in the
+    /// refusal; the person's own relayed input still reaches the window.
+    #[tokio::test]
+    async fn the_person_holding_a_window_stops_agent_calls_but_not_their_own() {
+        use crate::human_control::{WindowRef, CONTROL};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut registry = super::ToolRegistry::new();
+        registry.register(Box::new(ArgumentProbe {
+            hits: hits.clone(),
+            last_args: Arc::new(Mutex::new(None)),
+            def: super::ToolDef {
+                name: "click".into(),
+                description: "test input".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: false,
+                destructive: false,
+                idempotent: false,
+                open_world: false,
+            },
+        }));
+        registry.register(Box::new(crate::human_control::ClaimControlTool));
+        let registry = Arc::new(registry);
+        // A window no other test uses: the control state is process-wide.
+        let window = WindowRef {
+            pid: 990_001,
+            window_id: 990_002,
+        };
+        let agent = serde_json::json!({
+            "pid": 990_001, "window_id": 990_002, "session": "held-window-agent"
+        });
+
+        let worked = registry
+            .invoke_from_trusted_adapter("click", agent.clone())
+            .await;
+        assert_ne!(worked.is_error, Some(true), "{worked:?}");
+        CONTROL.take(window);
+
+        let refused = registry
+            .invoke_from_trusted_adapter("click", agent.clone())
+            .await;
+        assert_eq!(refused.is_error, Some(true));
+        let structured = refused.structured_content.clone().expect("structured");
+        assert_eq!(structured["code"], "user_in_control");
+        assert_eq!(structured["reason"], "manual_takeover");
+        assert!(
+            structured["hint"]
+                .as_str()
+                .is_some_and(|hint| hint.contains("claim_control")),
+            "{structured}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the stopped click never ran"
+        );
+
+        let relayed = registry
+            .invoke_from_trusted_adapter(
+                "click",
+                serde_json::json!({
+                    "pid": 990_001, "window_id": 990_002,
+                    "_session_id": "viewer-person-1", "_input_origin": "human"
+                }),
+            )
+            .await;
+        assert_ne!(relayed.is_error, Some(true), "{relayed:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        CONTROL
+            .release(window)
+            .expect("the agent must claim it back");
+        let handed_back = registry
+            .invoke_from_trusted_adapter("click", agent.clone())
+            .await;
+        let structured = handed_back.structured_content.expect("structured");
+        assert_eq!(structured["reason"], "handed_back");
+        assert_eq!(
+            structured["next_call"]["tool"], "claim_control",
+            "{structured}"
+        );
+        assert_eq!(
+            structured["next_call"]["arguments"]["session"], "held-window-agent",
+            "{structured}"
+        );
+
+        let claimed = registry
+            .invoke_from_trusted_adapter(
+                "claim_control",
+                serde_json::json!({"session": "held-window-agent"}),
+            )
+            .await;
+        assert_eq!(claimed.structured_content.expect("claim")["claimed"], true);
+        let resumed = registry.invoke_from_trusted_adapter("click", agent).await;
+        assert_ne!(resumed.is_error, Some(true), "{resumed:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
     }
 
     /// Calls `click` through the registry it is registered in.

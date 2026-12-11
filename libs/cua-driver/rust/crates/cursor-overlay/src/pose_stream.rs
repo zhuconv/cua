@@ -128,6 +128,11 @@ impl PoseTrack {
     /// Compact JSON for the helper: `{"samples": [[t, x, y, dx, dy, rot],
     /// ...], "arrival": t | null, "rest": [phase, hold, from]}`.
     pub fn to_json(&self) -> String {
+        self.to_value().to_string()
+    }
+
+    /// [`Self::to_json`] as a JSON value.
+    pub fn to_value(&self) -> serde_json::Value {
         let samples: Vec<[f64; 6]> = self
             .samples
             .iter()
@@ -151,7 +156,6 @@ impl PoseTrack {
                 round(self.rest.from, 4),
             ],
         })
-        .to_string()
     }
 
     /// Seconds until the action waiting on the move is released.
@@ -168,6 +172,11 @@ impl PoseLook {
     /// "#rrggbb", "radius": pt, "peak": a, "stops": [[o, k], ...], "body":
     /// [x, y]} | null}`.
     pub fn to_json(&self) -> String {
+        self.to_value().to_string()
+    }
+
+    /// [`Self::to_json`] as a JSON value.
+    pub fn to_value(&self) -> serde_json::Value {
         let float = self.float.map(|f| {
             json!({
                 "secs": f.secs,
@@ -194,7 +203,6 @@ impl PoseLook {
             "float": float,
             "halo": halo,
         })
-        .to_string()
     }
 }
 
@@ -294,6 +302,25 @@ impl RenderStateCore {
         }
     }
 
+    /// The pose now, as a one-sample track that ends at rest.
+    fn still_track(&self) -> PoseTrack {
+        let (x, y) = self.hotspot();
+        let float = self.float_offset();
+        PoseTrack {
+            samples: vec![PoseSample {
+                t: 0.0,
+                x,
+                y,
+                float_dx: float.dx,
+                float_dy: float.dy,
+                rotation: float.tilt,
+            }],
+            arrival: None,
+            release: None,
+            rest: self.rest_float(),
+        }
+    }
+
     fn hotspot(&self) -> (f64, f64) {
         crate::pointer_for_anchor(self.pos.0, self.pos.1, self.heading)
     }
@@ -333,6 +360,28 @@ impl PoseModel {
         self.map.cursor_mut(key)
     }
 
+    /// `key`'s cursor, never created. `None` for an unknown or ended session.
+    pub fn cursor(&self, key: &str) -> Option<&RenderStateCore> {
+        self.map.cursors.get(key)
+    }
+
+    /// `key`'s poses from `now`: the rest of the move in flight, else the
+    /// resting pose as one sample. For a surface that starts drawing a cursor
+    /// mid-session. `None` for an unknown, unplaced or ended cursor.
+    pub fn current(&mut self, key: &str, now: Instant) -> Option<PoseTrack> {
+        self.advance(now);
+        let core = self.map.cursors.get(key).filter(|core| core.placed)?;
+        let in_flight = core
+            .trajectory
+            .as_ref()
+            .is_some_and(|traj| core.motion_t < traj.duration());
+        if in_flight {
+            core.pose_track(POSE_STEP_SECS)
+        } else {
+            Some(core.still_track())
+        }
+    }
+
     /// Apply one overlay message at `now`. `draws` says whether it reaches
     /// the surface. Returns the poses to play for a move or snap that does.
     pub fn apply(&mut self, msg: &OverlayMsg, draws: bool, now: Instant) -> Option<PoseTrack> {
@@ -365,23 +414,7 @@ impl PoseModel {
         let core = self.map.cursors.get(key)?;
         let track = match cmd {
             OverlayCommand::MoveTo { .. } => core.pose_track(POSE_STEP_SECS),
-            OverlayCommand::SnapTo { .. } => {
-                let (x, y) = core.hotspot();
-                let float = core.float_offset();
-                Some(PoseTrack {
-                    samples: vec![PoseSample {
-                        t: 0.0,
-                        x,
-                        y,
-                        float_dx: float.dx,
-                        float_dy: float.dy,
-                        rotation: float.tilt,
-                    }],
-                    arrival: None,
-                    release: None,
-                    rest: core.rest_float(),
-                })
-            }
+            OverlayCommand::SnapTo { .. } => Some(core.still_track()),
             OverlayCommand::ClickPulse { x, y } => {
                 self.surface_hotspot = Some((*x, *y));
                 None
@@ -489,11 +522,11 @@ mod tests {
                 track
                     .samples
                     .iter()
-                    .any(|s| s.float_dx.hypot(s.float_dy) > 1.0),
+                    .any(|s| s.float_dx.hypot(s.float_dy) > crate::theme::DISPLAY_SIZE as f64 / 42.0),
                 "{mode:?}: floats while travelling"
             );
             assert!(
-                track.samples.iter().any(|s| s.float_dx.abs() > 0.5),
+                track.samples.iter().any(|s| s.float_dx.abs() > 0.5 * crate::theme::DISPLAY_SIZE as f64 / 42.0),
                 "{mode:?}: sways while travelling"
             );
             assert!(track.samples.windows(2).all(|w| w[0].t < w[1].t));
@@ -532,7 +565,7 @@ mod tests {
         assert!(track
             .samples
             .iter()
-            .any(|s| s.float_dx.hypot(s.float_dy) > 1.0));
+            .any(|s| s.float_dx.hypot(s.float_dy) > crate::theme::DISPLAY_SIZE as f64 / 42.0));
         let drop = arrival_sample(&track);
         assert_eq!(
             (drop.float_dx, drop.float_dy, drop.rotation),

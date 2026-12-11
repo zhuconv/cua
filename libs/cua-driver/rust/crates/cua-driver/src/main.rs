@@ -27,6 +27,7 @@ mod bundle;
 mod check_update_tool;
 mod cli;
 mod connect;
+mod cursor_feed;
 mod doctor;
 mod driver_service_http;
 #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -48,6 +49,7 @@ mod selftest;
 mod serve;
 mod skills;
 mod stop;
+mod takeover;
 mod telemetry;
 mod updater;
 mod version_check;

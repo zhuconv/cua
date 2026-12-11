@@ -19,32 +19,71 @@ pub const DEFAULT_THEME_ID: &str = "cua.default";
 pub const DEFAULT_THEME_VERSION: &str = "2.0.0";
 pub const THEME_PROFILE: &str = "cua-driver-actions-v2";
 pub const CANVAS_SIZE: f32 = 128.0;
-pub const DISPLAY_SIZE: f32 = 42.0;
+/// Agent Watch fork (12-10): 33 points, down from 42, so the cursor covers less of a small window (30 read too small).
+pub const DISPLAY_SIZE: f32 = 33.0;
 
-pub const DEFAULT_CURSOR_FILL: [u8; 4] = [94, 192, 232, 255];
+/// The blue the `cua.default` artwork is drawn in: the parts in it take each session's fill.
+pub const ARTWORK_PALETTE_KEY: [u8; 4] = [94, 192, 232, 255];
 
-const SESSION_CURSOR_FILLS: &[[u8; 4]] = &[
-    [178, 132, 255, 255],
-    [247, 132, 170, 255],
-    [96, 218, 174, 255],
-    [244, 178, 66, 255],
-    [76, 204, 224, 255],
-    [221, 113, 236, 255],
-    [232, 82, 98, 255],
-    [184, 220, 54, 255],
-    [80, 126, 236, 255],
-];
+/// Blue: the first agent's cursor, and the cursor of calls made without a session.
+pub const DEFAULT_CURSOR_FILL: [u8; 4] = [59, 130, 246, 255];
+/// Orange: a second agent's cursor while the first one's is still on screen.
+pub const SECOND_CURSOR_FILL: [u8; 4] = [249, 115, 22, 255];
 
-/// Return the stable fill color for one session-owned cursor.
-///
-/// The anonymous/default cursor keeps the original Cua blue. Named sessions
-/// hash into the former multi-cursor palette so concurrent runs are visually
-/// distinct without accepting an agent-controlled styling argument.
+/// Agent Watch fork (12-10): two colours only, where upstream hashed sessions into nine, so a person always
+/// knows the colours: blue, and orange beside it.
+const SESSION_CURSOR_FILLS: &[[u8; 4]] = &[DEFAULT_CURSOR_FILL, SECOND_CURSOR_FILL];
+
+/// The colour each session's cursor took when it was created, by index into `SESSION_CURSOR_FILLS`.
+fn session_slots() -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
+    static SLOTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+        std::sync::OnceLock::new();
+    SLOTS.get_or_init(Default::default)
+}
+
+/// Give a new session's cursor its colour, from the cursors already there (`others`): the first colour none
+/// of them holds, else the one fewest hold. So the first agent is blue, a second beside it orange, and the
+/// next agent blue again once the first has ended, whatever the sessions are called. A session keeps its
+/// colour until [`release_session_fill`].
+pub fn assign_session_fill<'a>(session_id: &str, others: impl IntoIterator<Item = &'a str>) {
+    if session_id.is_empty() || session_id == "default" {
+        return;
+    }
+    let mut slots = session_slots().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slots.contains_key(session_id) {
+        return;
+    }
+    let mut held = vec![0usize; SESSION_CURSOR_FILLS.len()];
+    for other in others {
+        if let Some(&slot) = slots.get(other) {
+            held[slot] += 1;
+        }
+    }
+    let slot = (0..held.len()).min_by_key(|&slot| (held[slot], slot)).unwrap_or(0);
+    slots.insert(session_id.to_owned(), slot);
+}
+
+/// The session ended: its colour is free for the next one.
+pub fn release_session_fill(session_id: &str) {
+    session_slots()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(session_id);
+}
+
+/// Return the fill color for one session-owned cursor: the one it was given when its cursor was created
+/// ([`assign_session_fill`]), else a stable pick from its name. The anonymous/default cursor is blue.
 pub fn session_fill_rgba(session_id: &str) -> [u8; 4] {
     if session_id.is_empty() || session_id == "default" {
         return DEFAULT_CURSOR_FILL;
     }
-
+    if let Some(&slot) = session_slots()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(session_id)
+    {
+        return SESSION_CURSOR_FILLS[slot];
+    }
     SESSION_CURSOR_FILLS[stable_session_index(session_id, SESSION_CURSOR_FILLS.len())]
 }
 
@@ -236,14 +275,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_theme_uses_compact_42_point_footprint() {
-        assert_eq!(DISPLAY_SIZE, 42.0);
+    fn default_theme_uses_compact_33_point_footprint() {
+        assert_eq!(DISPLAY_SIZE, 33.0);
     }
 
     #[test]
-    fn default_cursor_keeps_original_blue_fill() {
+    fn default_cursor_is_blue() {
         assert_eq!(session_fill_rgba("default"), DEFAULT_CURSOR_FILL);
-        assert_eq!(session_fill_hex("default"), "#5EC0E8");
+        assert_eq!(session_fill_hex("default"), "#3B82F6");
+    }
+
+    #[test]
+    fn cursors_take_blue_then_orange_and_give_the_colour_back_when_they_end() {
+        // Names whose hash would pick either colour: the order on screen decides, not the name.
+        assign_session_fill("fill-test-anarlog-look", []);
+        assert_eq!(session_fill_rgba("fill-test-anarlog-look"), DEFAULT_CURSOR_FILL);
+        assign_session_fill("fill-test-second", ["fill-test-anarlog-look"]);
+        assert_eq!(session_fill_rgba("fill-test-second"), SECOND_CURSOR_FILL);
+        // A third beside both takes the colour fewest hold: blue, the first on a tie.
+        assign_session_fill("fill-test-third", ["fill-test-anarlog-look", "fill-test-second"]);
+        assert_eq!(session_fill_rgba("fill-test-third"), DEFAULT_CURSOR_FILL);
+        // Asking again changes nothing.
+        assign_session_fill("fill-test-second", []);
+        assert_eq!(session_fill_rgba("fill-test-second"), SECOND_CURSOR_FILL);
+        // The first ends: the next agent beside the second is blue again.
+        release_session_fill("fill-test-anarlog-look");
+        release_session_fill("fill-test-third");
+        assign_session_fill("fill-test-next", ["fill-test-second"]);
+        assert_eq!(session_fill_rgba("fill-test-next"), DEFAULT_CURSOR_FILL);
+        for id in ["fill-test-second", "fill-test-next"] {
+            release_session_fill(id);
+        }
     }
 
     #[test]

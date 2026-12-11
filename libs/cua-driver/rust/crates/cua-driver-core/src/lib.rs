@@ -14,6 +14,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod guide;
+pub mod human_control;
 pub mod mcp_skills;
 pub mod mcp_wire;
 

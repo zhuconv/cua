@@ -54,6 +54,33 @@ struct TrustedConnectionSession {
 type TrustedResumeRegistry =
     std::sync::Arc<tokio::sync::Mutex<HashMap<String, TrustedResumeRecord>>>;
 
+/// A proxy's `session_begin` asked that the windows its agent reads be kept from
+/// being judged fully covered (`keep_visible: "fill"`; macOS only). `session` is
+/// the transport id in the runtime's private namespace, as tools and session-end
+/// hooks see it.
+fn begin_keep_visible(req: &cua_driver_core::daemon::DaemonRequest, session: &str) {
+    #[cfg(target_os = "macos")]
+    if req
+        .args
+        .as_ref()
+        .and_then(|args| args.get("keep_visible"))
+        .and_then(serde_json::Value::as_str)
+        == Some(platform_macos::keep_visible::FILL)
+    {
+        platform_macos::keep_visible::enable(session);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (req, session);
+}
+
+/// A proxy's control connection closed: give back the windows its session still holds.
+fn end_keep_visible(session: &str) {
+    #[cfg(target_os = "macos")]
+    platform_macos::keep_visible::forget(session);
+    #[cfg(not(target_os = "macos"))]
+    let _ = session;
+}
+
 fn new_resume_credential() -> String {
     format!("resume-{}", uuid::Uuid::new_v4())
 }
@@ -1210,6 +1237,8 @@ async fn serve_claimed_socket(
                     // kernel-guaranteed), the post-loop block reaps the session.
                     let mut control_session_id: Option<String> = None;
                     let mut trusted_session: Option<TrustedConnectionSession> = None;
+                    // The person behind a viewer connection (takeover.rs).
+                    let mut person = crate::takeover::Person::default();
 
                     while let Ok(Some(line)) = lines.next_line().await {
                         let req: DaemonRequest = match serde_json::from_str(&line) {
@@ -1236,6 +1265,23 @@ async fn serve_claimed_socket(
                                 // Registry and session lifetime belong to this stream.
                                 let _ = crate::mcp_envelope::accept(reg.clone(), lines.into_inner(), writer).await;
                                 return;
+                            }
+                            "cursor_feed" if control_session_id.is_none() && trusted_session.is_none() && !person.is_bound() => {
+                                // A read-only stream of the agent cursors: it
+                                // carries no tool call and names no session.
+                                crate::cursor_feed::serve(lines, writer).await;
+                                return;
+                            }
+                            _ if crate::takeover::is_method(&req.method)
+                                && control_session_id.is_none()
+                                && trusted_session.is_none() =>
+                            {
+                                // The person watching an agent's window: watch,
+                                // take over, hand back (takeover.rs).
+                                let resp = crate::takeover::handle(&reg, &mut person, req).await;
+                                let _ = writer.write_all(
+                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
+                                ).await;
                             }
                             "metadata" => {
                                 let resp = daemon_metadata_response(&reg);
@@ -1506,6 +1552,7 @@ async fn serve_claimed_socket(
                                         .lock()
                                         .unwrap()
                                         .insert(sid.to_owned());
+                                    begin_keep_visible(&req, &reg.private_transport_id(sid));
                                 }
                                 let resp = DaemonResponse::ok(
                                     serde_json::json!({"session_begin": true})
@@ -1560,10 +1607,12 @@ async fn serve_claimed_socket(
                     if let Some(sid) = control_session_id {
                         active_proxy_sessions().lock().unwrap().remove(&sid);
                         reg.end_transport_sessions(&sid);
+                        end_keep_visible(&reg.private_transport_id(&sid));
                     }
                     if let Some(connection) = trusted_session {
                         detach_trusted_connection(&trusted_resume_registry, connection).await;
                     }
+                    person.close(&reg);
                 });
             }
             _ = &mut shutdown_rx => {
@@ -2042,6 +2091,8 @@ async fn serve_claimed_socket(
                     // loop equally reliably.
                     let mut control_session_id: Option<String> = None;
                     let mut trusted_session: Option<TrustedConnectionSession> = None;
+                    // The person behind a viewer connection (takeover.rs).
+                    let mut person = crate::takeover::Person::default();
 
                     while let Ok(Some(line)) = lines.next_line().await {
                         let req: DaemonRequest = match serde_json::from_str(&line) {
@@ -2065,6 +2116,22 @@ async fn serve_claimed_socket(
                                 // Same transport-owned receiver as the Unix branch.
                                 let _ = crate::mcp_envelope::accept(reg.clone(), lines.into_inner(), writer).await;
                                 return;
+                            }
+                            "cursor_feed" if control_session_id.is_none() && trusted_session.is_none() && !person.is_bound() => {
+                                // Same read-only cursor stream as the Unix branch.
+                                crate::cursor_feed::serve(lines, writer).await;
+                                return;
+                            }
+                            _ if crate::takeover::is_method(&req.method)
+                                && control_session_id.is_none()
+                                && trusted_session.is_none() =>
+                            {
+                                // The person watching an agent's window: watch,
+                                // take over, hand back (takeover.rs).
+                                let resp = crate::takeover::handle(&reg, &mut person, req).await;
+                                let _ = writer.write_all(
+                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
+                                ).await;
                             }
                             "metadata" => {
                                 let resp = daemon_metadata_response(&reg);
@@ -2315,6 +2382,7 @@ async fn serve_claimed_socket(
                                         .lock()
                                         .unwrap()
                                         .insert(sid.to_owned());
+                                    begin_keep_visible(&req, &reg.private_transport_id(sid));
                                 }
                                 let resp = DaemonResponse::ok(
                                     serde_json::json!({"session_begin": true})
@@ -2358,10 +2426,12 @@ async fn serve_claimed_socket(
                     if let Some(sid) = control_session_id {
                         active_proxy_sessions().lock().unwrap().remove(&sid);
                         reg.end_transport_sessions(&sid);
+                        end_keep_visible(&reg.private_transport_id(&sid));
                     }
                     if let Some(connection) = trusted_session {
                         detach_trusted_connection(&trusted_resume_registry, connection).await;
                     }
+                    person.close(&reg);
                 });
             }
             _ = &mut shutdown_rx => {

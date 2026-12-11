@@ -20,13 +20,15 @@ static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "agent_display".into(),
-        description: "Create, list or remove a virtual display the agent works on, so app \
-             windows can be moved off the user's screen with set_window_frame (use the returned \
-             x, y, width, height as the target area; screenshots of a virtual display are 1:1, \
-             not Retina). `create` adds an extra display of width x height pixels owned by the \
-             calling session, removed by `remove`, when that session ends or idles out, or \
-             when the daemon exits; `list` returns the displays this daemon \
-             created; `remove` needs a display_id. Requires no TCC permissions."
+        description: "List or remove the virtual displays this daemon created. `create` is off \
+             in this build unless the person running it set CUA_DRIVER_AGENT_DISPLAY=1: macOS \
+             treats a virtual display as a real screen, so it moves the person's Dock, menu bar \
+             and windows and breaks their shortcuts while it exists. Work on the window where it \
+             is; if it has to stay uncovered, ask the person. When on, `create` adds a display of \
+             width x height pixels owned by the calling session (removed by `remove`, when that \
+             session ends or idles out, or when the daemon exits) for set_window_frame to move \
+             windows onto; `list` returns this daemon's displays; `remove` needs a display_id. \
+             Requires no TCC permissions."
             .into(),
         input_schema: json!({
             "type": "object",
@@ -62,6 +64,21 @@ fn info_json(info: &DisplayInfo) -> Value {
     })
 }
 
+/// The environment switch that lets `create` add a display.
+const ALLOW_ENV: &str = "CUA_DRIVER_AGENT_DISPLAY";
+
+/// Whether this daemon may create virtual displays: only when the person who
+/// started it asked for it, since a new display rearranges their own screen.
+fn creation_allowed(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "true" | "on" | "yes"))
+}
+
+const CREATION_OFF: &str = "agent_display: creating a virtual display is off in this build \
+     (macOS treats it as a real screen: the person's Dock, menu bar and windows move, and their \
+     shortcuts stop working while it exists). Work on the window where it is; if it has to stay \
+     uncovered for you to read it, ask the person instead. The person can turn creation on by \
+     starting the driver with CUA_DRIVER_AGENT_DISPLAY=1.";
+
 fn edge(args: &Value, key: &str, default: u32) -> Result<u32, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(default),
@@ -81,6 +98,9 @@ impl Tool for AgentDisplayTool {
     async fn invoke(&self, args: Value) -> ToolResult {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("");
         match action {
+            "create" if !creation_allowed(std::env::var(ALLOW_ENV).ok().as_deref()) => {
+                ToolResult::error(CREATION_OFF)
+            }
             "create" => {
                 let (width, height) =
                     match (edge(&args, "width", 1920), edge(&args, "height", 1080)) {
@@ -129,6 +149,22 @@ impl Tool for AgentDisplayTool {
                 None => ToolResult::error("agent_display: `remove` needs an integer `display_id`"),
             },
             _ => ToolResult::error("agent_display: `action` must be create, list or remove"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creation_is_off_unless_the_person_turned_it_on() {
+        assert!(!creation_allowed(None));
+        for off in ["", "0", "false", "off", "no", "2"] {
+            assert!(!creation_allowed(Some(off)), "{off:?}");
+        }
+        for on in ["1", "true", "on", "yes", " 1 "] {
+            assert!(creation_allowed(Some(on)), "{on:?}");
         }
     }
 }

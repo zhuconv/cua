@@ -310,7 +310,7 @@ async fn supervise_control_connection<T>(
 /// persistent control connection, allowing the daemon to reap the MCP session
 /// and its recording, preview, and overlay state (issue #2002).
 async fn run_proxy_io<R, W>(
-    mut reader: R,
+    reader: R,
     mut writer: W,
     socket_path: &str,
     cached_tools_list: &Arc<serde_json::Value>,
@@ -322,16 +322,26 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut line = String::new();
+    let mut lines = reader.lines();
     let mut session_observed = false;
     let mut protocol_session = ProtocolSession::default();
+    // Cursor-feed notifications (`cua/watchCursors`) share stdout with the
+    // responses. This loop is their only writer, so lines never interleave.
+    let (notes_tx, mut notes) = tokio::sync::mpsc::channel::<String>(NOTE_BACKLOG);
+    let mut cursor_feed: Option<tokio::task::JoinHandle<()>> = None;
 
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
+        let next = tokio::select! {
+            biased;
+            Some(note) = notes.recv() => {
+                write_line(&mut writer, &note).await?;
+                continue;
+            }
+            next = lines.next_line() => next?,
+        };
+        let Some(line) = next else {
             break; // EOF — MCP client disconnected (stdin closed).
-        }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -357,12 +367,23 @@ where
                     )?;
                     Ok(era)
                 });
-                if let Err(response) = admission {
-                    writer
-                        .write_all(serde_json::to_string(&response)?.as_bytes())
-                        .await?;
-                    writer.write_all(b"\n").await?;
-                    writer.flush().await?;
+                let era = match admission {
+                    Ok(era) => era,
+                    Err(response) => {
+                        writer
+                            .write_all(serde_json::to_string(&response)?.as_bytes())
+                            .await?;
+                        writer.write_all(b"\n").await?;
+                        writer.flush().await?;
+                        continue;
+                    }
+                };
+                if req.method == WATCH_CURSORS_METHOD {
+                    let id = req.id.clone().unwrap_or(serde_json::Value::Null);
+                    let response =
+                        watch_cursors(&mut cursor_feed, socket_path, &notes_tx, id).await;
+                    let response = mcp_wire::finish_response(era, WATCH_CURSORS_METHOD, response);
+                    write_line(&mut writer, &serde_json::to_string(&response)?).await?;
                     continue;
                 }
                 if text_only {
@@ -395,15 +416,19 @@ where
                     })
                     .flatten();
                 let id = req.id.clone().unwrap_or(serde_json::Value::Null);
-                let mut response = handle_proxy_request(
-                    req,
-                    id,
-                    socket_path,
-                    cached_tools_list,
-                    session_id,
-                    daemon_observes_tool_calls,
+                let mut response = pump_notes(
+                    &mut writer,
+                    &mut notes,
+                    handle_proxy_request(
+                        req,
+                        id,
+                        socket_path,
+                        cached_tools_list,
+                        session_id,
+                        daemon_observes_tool_calls,
+                    ),
                 )
-                .await;
+                .await?;
                 if text_only {
                     cua_driver_core::text_only::strip_images(&mut response);
                 }
@@ -434,7 +459,11 @@ where
         writer.flush().await?;
     }
 
-    // Reached on a clean stdin EOF (the `n == 0` break above) — the normal
+    if let Some(feed) = cursor_feed {
+        feed.abort();
+    }
+
+    // Reached on a clean stdin EOF (the `next_line` break above) — the normal
     // "MCP client disconnected" seam. Session teardown is NO LONGER done here:
     // it's fully subsumed by the persistent control connection spawned at
     // startup. On any proxy exit — graceful stdin EOF (this path), an I/O
@@ -443,6 +472,164 @@ where
     // `session_end(session_id)` once (idempotent). That single path reliably
     // covers the ungraceful-death case the old best-effort exit hook missed.
     Ok(())
+}
+
+/// MCP request that starts the read-only cursor feed on this connection:
+/// afterwards every agent-cursor event arrives as a
+/// [`CURSOR_NOTIFICATION`]. It is not a tool, so agents never see it in
+/// `tools/list`, and it names no session.
+const WATCH_CURSORS_METHOD: &str = "cua/watchCursors";
+/// MCP notification carrying one cursor-feed event as its params (see
+/// `cursor_overlay::feed`). A `{"type": "closed"}` event ends the feed.
+const CURSOR_NOTIFICATION: &str = "notifications/cua/cursor";
+/// Notifications waiting for stdout. When the client stops reading, the
+/// daemon drops the feed instead of this proxy buffering without bound.
+const NOTE_BACKLOG: usize = 256;
+
+async fn write_line<W: AsyncWrite + Unpin>(writer: &mut W, line: &str) -> std::io::Result<()> {
+    writer.write_all(line.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await
+}
+
+/// Run `work` while writing the cursor notifications that arrive meanwhile,
+/// so a slow tool call never holds the feed up.
+async fn pump_notes<W, T>(
+    writer: &mut W,
+    notes: &mut tokio::sync::mpsc::Receiver<String>,
+    work: impl std::future::Future<Output = T>,
+) -> std::io::Result<T>
+where
+    W: AsyncWrite + Unpin,
+{
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            out = &mut work => return Ok(out),
+            Some(note) = notes.recv() => write_line(writer, &note).await?,
+        }
+    }
+}
+
+/// Answer `cua/watchCursors`: open the daemon's cursor feed once per proxy
+/// and relay it as notifications. Asking again while it runs succeeds.
+async fn watch_cursors(
+    feed: &mut Option<tokio::task::JoinHandle<()>>,
+    socket_path: &str,
+    notes: &tokio::sync::mpsc::Sender<String>,
+    id: serde_json::Value,
+) -> Response {
+    if feed.as_ref().is_some_and(|task| !task.is_finished()) {
+        return Response::ok(
+            id,
+            serde_json::json!({
+                "watching": true,
+                "feed_version": cursor_overlay::feed::FEED_VERSION,
+            }),
+        );
+    }
+    match open_cursor_feed(socket_path).await {
+        Ok((version, lines)) => {
+            *feed = Some(tokio::spawn(relay_cursor_feed(lines, notes.clone())));
+            Response::ok(
+                id,
+                serde_json::json!({"watching": true, "feed_version": version}),
+            )
+        }
+        Err(CursorFeedError::Refused(reason)) => Response::error(
+            id,
+            -32601,
+            format!("cua/watchCursors is not available from this driver: {reason}"),
+        ),
+        Err(CursorFeedError::Transport(error)) => Response::error(
+            id,
+            -32603,
+            format!("could not open the cursor feed: {error}"),
+        ),
+    }
+}
+
+enum CursorFeedError {
+    /// The daemon answered but has no feed: an older daemon, or no overlay.
+    Refused(String),
+    Transport(anyhow::Error),
+}
+
+type FeedLines = tokio::io::Lines<BufReader<cua_driver_core::ipc::LocalIpcStream>>;
+
+/// Ask the daemon for its cursor feed on a connection of its own. Returns the
+/// feed version and the event lines that follow the acknowledgement.
+async fn open_cursor_feed(socket_path: &str) -> Result<(u64, FeedLines), CursorFeedError> {
+    let transport = |error: anyhow::Error| CursorFeedError::Transport(error);
+    let mut stream = cua_driver_core::ipc::LocalIpcStream::connect(
+        socket_path,
+        cua_driver_core::ipc::ConnectPolicy::REQUEST,
+    )
+    .await
+    .map_err(|error| transport(error.into()))?;
+    let request = DaemonRequest {
+        method: "cursor_feed".into(),
+        name: None,
+        args: None,
+        session_id: None,
+        observation_origin: None,
+        client_kind: None,
+    };
+    let request = serde_json::to_string(&request).map_err(|error| transport(error.into()))?;
+    write_line(&mut stream, &request)
+        .await
+        .map_err(|error| transport(error.into()))?;
+    let mut lines = BufReader::new(stream).lines();
+    let acknowledgement =
+        tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .map_err(|_| transport(anyhow::anyhow!("the daemon did not answer within 5 s")))?
+            .map_err(|error| transport(error.into()))?
+            .ok_or_else(|| transport(anyhow::anyhow!("the daemon closed the connection")))?;
+    let response: DaemonResponse =
+        serde_json::from_str(&acknowledgement).map_err(|error| transport(error.into()))?;
+    if !response.ok {
+        return Err(CursorFeedError::Refused(
+            response.error.unwrap_or_else(|| "no reason given".into()),
+        ));
+    }
+    let version = response
+        .result
+        .as_ref()
+        .and_then(|result| result.get("cursor_feed"))
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| transport(anyhow::anyhow!("malformed cursor feed acknowledgement")))?;
+    Ok((version, lines))
+}
+
+/// Relay each feed event as a notification until the feed or the client
+/// goes away, then say the feed closed.
+async fn relay_cursor_feed<R>(
+    mut lines: tokio::io::Lines<R>,
+    notes: tokio::sync::mpsc::Sender<String>,
+) where
+    R: AsyncBufRead + Unpin,
+{
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let note = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": CURSOR_NOTIFICATION,
+            "params": event,
+        });
+        if notes.send(note.to_string()).await.is_err() {
+            return;
+        }
+    }
+    let closed = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": CURSOR_NOTIFICATION,
+        "params": {"type": "closed"},
+    });
+    let _ = notes.send(closed.to_string()).await;
 }
 
 fn proxy_knows_tool(cached_tools_list: &serde_json::Value, name: &str) -> bool {
@@ -470,6 +657,17 @@ fn proxy_knows_tool(cached_tools_list: &serde_json::Value, name: &str) -> bool {
 /// On EOF/error (daemon-side close, broken pipe), this future completes and
 /// its supervisor closes the MCP proxy. Per-call connections must never keep
 /// serving the ended identity. Startup connection failures follow the same path.
+/// `session_begin`'s arguments: `keep_visible: "fill"` when whoever started this
+/// proxy set CUA_DRIVER_KEEP_VISIBLE=fill (Agent Watch does for its tasks). The
+/// daemon then enlarges each window this session reads to its display's usable
+/// area, so the person's windows never cover all of it, and puts it back later.
+fn session_begin_args() -> Option<serde_json::Value> {
+    std::env::var("CUA_DRIVER_KEEP_VISIBLE")
+        .ok()
+        .filter(|value| value.trim().eq_ignore_ascii_case("fill"))
+        .map(|_| serde_json::json!({ "keep_visible": "fill" }))
+}
+
 async fn run_control_connection(
     socket_path: String,
     session_id: String,
@@ -478,7 +676,7 @@ async fn run_control_connection(
     let begin = DaemonRequest {
         method: "session_begin".into(),
         name: None,
-        args: None,
+        args: session_begin_args(),
         session_id: Some(session_id.clone()),
         observation_origin: None,
         client_kind: None,
@@ -1621,5 +1819,185 @@ mod tests {
         assert!(!daemon_owns_tool_observation(&serde_json::json!({
             "tool_observation_owner": "proxy"
         })));
+    }
+
+    /// Serve one `cursor_feed` connection: check the request, answer with
+    /// `acknowledgement`, write `events`, then hold the connection open
+    /// until `close` fires.
+    #[cfg(unix)]
+    async fn fake_cursor_feed_daemon(
+        listener: tokio::net::UnixListener,
+        acknowledgement: serde_json::Value,
+        events: Vec<serde_json::Value>,
+        close: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        use tokio::io::AsyncBufReadExt as _;
+        let (stream, _) = listener.accept().await.expect("accept feed connection");
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        let request = lines.next_line().await.unwrap().expect("feed request");
+        let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(request["method"], "cursor_feed");
+        assert!(
+            request.get("session_id").is_none(),
+            "the feed names no session"
+        );
+        writer
+            .write_all(format!("{acknowledgement}\n").as_bytes())
+            .await
+            .unwrap();
+        for event in events {
+            writer
+                .write_all(format!("{event}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        let _ = close.await;
+    }
+
+    #[cfg(unix)]
+    async fn read_json_line(
+        lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+    ) -> serde_json::Value {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("a line within 5 s")
+            .unwrap()
+            .expect("proxy output open");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// `cua/watchCursors` answers once, then relays each daemon feed event
+    /// as a `notifications/cua/cursor` between ordinary replies.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_cursors_relays_the_daemon_feed_as_notifications() {
+        use serde_json::json;
+        use tokio::io::AsyncBufReadExt as _;
+
+        let directory = cua_driver_testkit::socket_tempdir().expect("temporary socket directory");
+        let socket = directory.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind test daemon");
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        let daemon = tokio::spawn(fake_cursor_feed_daemon(
+            listener,
+            json!({"ok": true, "result": {"cursor_feed": 1}}),
+            vec![
+                json!({"type": "state", "cursor": 1, "label": "run", "window_id": 9}),
+                json!({"type": "click", "cursor": 1, "x": 10.0, "y": 20.0}),
+            ],
+            close_rx,
+        ));
+
+        let (mut client_in, proxy_in) = tokio::io::duplex(1 << 16);
+        let (proxy_out, client_out) = tokio::io::duplex(1 << 16);
+        let socket_path = socket.to_str().unwrap().to_owned();
+        let proxy = tokio::spawn(async move {
+            let inventory = Arc::new(json!({"tools": []}));
+            run_proxy_io(
+                BufReader::new(proxy_in),
+                proxy_out,
+                &socket_path,
+                &inventory,
+                "watch-test",
+                false,
+                false,
+            )
+            .await
+        });
+        for request in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"cua/watchCursors","params":{}}),
+        ] {
+            client_in
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        let mut out = BufReader::new(client_out).lines();
+        assert_eq!(read_json_line(&mut out).await["id"], 1);
+        let watch = read_json_line(&mut out).await;
+        assert_eq!(watch["id"], 2);
+        assert_eq!(watch["result"]["watching"], true);
+        assert_eq!(watch["result"]["feed_version"], 1);
+        let state = read_json_line(&mut out).await;
+        assert_eq!(state["method"], "notifications/cua/cursor");
+        assert!(state.get("id").is_none(), "a notification has no id");
+        assert_eq!(state["params"]["type"], "state");
+        assert_eq!(state["params"]["window_id"], 9);
+        let click = read_json_line(&mut out).await;
+        assert_eq!(click["params"]["type"], "click");
+
+        // Asking again while the feed runs is harmless.
+        client_in
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"cua/watchCursors\",\"params\":{}}\n",
+            )
+            .await
+            .unwrap();
+        let again = read_json_line(&mut out).await;
+        assert_eq!(again["id"], 3);
+        assert_eq!(again["result"]["watching"], true);
+
+        // The daemon closing the feed is announced.
+        close_tx.send(()).unwrap();
+        daemon.await.unwrap();
+        let closed = read_json_line(&mut out).await;
+        assert_eq!(closed["params"]["type"], "closed");
+
+        drop(client_in);
+        proxy.await.unwrap().unwrap();
+    }
+
+    /// An older daemon without a feed makes `cua/watchCursors` a clear
+    /// method-not-found error rather than a silent success.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_cursors_reports_a_daemon_without_a_feed() {
+        use serde_json::json;
+
+        let directory = cua_driver_testkit::socket_tempdir().expect("temporary socket directory");
+        let socket = directory.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind test daemon");
+        let (_close_tx, close_rx) = tokio::sync::oneshot::channel();
+        let daemon = tokio::spawn(fake_cursor_feed_daemon(
+            listener,
+            json!({"ok": false, "error": "Unknown method: cursor_feed", "exit_code": 65}),
+            Vec::new(),
+            close_rx,
+        ));
+        let mut input = Vec::new();
+        for request in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"cua/watchCursors","params":{}}),
+        ] {
+            serde_json::to_writer(&mut input, &request).unwrap();
+            input.push(b'\n');
+        }
+        let mut output = Vec::new();
+        run_proxy_io(
+            BufReader::new(input.as_slice()),
+            &mut output,
+            socket.to_str().unwrap(),
+            &Arc::new(json!({"tools": []})),
+            "watch-refused-test",
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        daemon.abort();
+        let output = String::from_utf8(output).unwrap();
+        let reply: serde_json::Value =
+            serde_json::from_str(output.lines().nth(1).expect("watch reply")).unwrap();
+        assert_eq!(reply["id"], 2);
+        assert_eq!(reply["error"]["code"], -32601);
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Unknown method: cursor_feed"),
+            "{reply}"
+        );
     }
 }

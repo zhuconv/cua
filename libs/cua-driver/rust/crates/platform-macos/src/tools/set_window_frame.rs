@@ -154,6 +154,33 @@ fn is_self_process_target(pid: u32) -> bool {
     pid == std::process::id()
 }
 
+/// Move and resize one window the way set_window_frame does (position first,
+/// corrected until WindowServer agrees). `Ok` carries where WindowServer says it
+/// ended up. For `keep_visible`, which enlarges and restores agent windows.
+pub(crate) fn move_window(
+    pid: i32,
+    window_id: u32,
+    frame: &crate::windows::WindowBounds,
+) -> Result<Option<crate::windows::WindowBounds>, String> {
+    let pid = u32::try_from(pid).map_err(|_| format!("pid {pid} is out of range"))?;
+    let input = SetWindowFrameInput {
+        pid,
+        window_id: u64::from(window_id),
+        x: frame.x,
+        y: frame.y,
+        width: frame.width,
+        height: frame.height,
+        session: None,
+    };
+    let outcome = mutate_and_verify(&input)?;
+    Ok(outcome.observed.map(|observed| crate::windows::WindowBounds {
+        x: observed.x,
+        y: observed.y,
+        width: observed.width,
+        height: observed.height,
+    }))
+}
+
 fn mutate_and_verify(input: &SetWindowFrameInput) -> Result<FrameOutcome, String> {
     use crate::{
         ax::bindings::{

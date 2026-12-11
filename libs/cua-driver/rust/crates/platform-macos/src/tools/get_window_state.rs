@@ -287,6 +287,18 @@ impl Tool for GetWindowStateTool {
             }
         }
 
+        // A session whose MCP proxy asked for it (CUA_DRIVER_KEEP_VISIBLE=fill) gets the
+        // window enlarged to its display's usable area before its first read, so the
+        // person's windows never cover all of it and the app keeps drawing.
+        if let Some(transport) = args.opt_str("_transport_session_id") {
+            if crate::keep_visible::is_enabled(&transport) {
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::keep_visible::before_read(&transport, pid, window_id)
+                })
+                .await;
+            }
+        }
+
         let view = match cua_driver_core::window_state_view::ViewOptions::from_args(&args) {
             Ok(view) => view,
             Err(refusal) => return refusal,
