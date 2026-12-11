@@ -52,6 +52,9 @@ pub mod input;
 pub mod key_focus_guard;
 #[cfg(target_os = "macos")]
 mod permission_observation;
+/// The person's own presses and the window each went to (an agent working there waits).
+#[cfg(target_os = "macos")]
+pub mod person_input;
 #[cfg(target_os = "macos")]
 pub mod permissions;
 #[cfg(target_os = "macos")]

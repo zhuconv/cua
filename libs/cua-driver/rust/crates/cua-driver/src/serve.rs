@@ -73,6 +73,20 @@ fn begin_keep_visible(req: &cua_driver_core::daemon::DaemonRequest, session: &st
     let _ = (req, session);
 }
 
+/// The proxy's starter tagged its connection (CUA_DRIVER_SESSION_TAG; Agent
+/// Watch tags each task's agent): its windows are reported under the tag, and
+/// its turn can be ended by it.
+fn begin_tag(req: &cua_driver_core::daemon::DaemonRequest, transport: &str) {
+    if let Some(tag) = req
+        .args
+        .as_ref()
+        .and_then(|args| args.get("tag"))
+        .and_then(serde_json::Value::as_str)
+    {
+        cua_driver_core::human_control::CONTROL.tag_transport(transport, tag);
+    }
+}
+
 /// A proxy's control connection closed: give back the windows its session still holds.
 fn end_keep_visible(session: &str) {
     #[cfg(target_os = "macos")]
@@ -1152,6 +1166,9 @@ async fn serve_claimed_socket(
     let bound_socket = socket_identity(socket_path)?;
 
     eprintln!("Cua Driver daemon listening on {socket_path}");
+    // The person's own presses on an agent's window pause it (see takeover).
+    #[cfg(target_os = "macos")]
+    crate::takeover::watch_person_input();
 
     // Compare the bound socket itself, not the spelling of its path. Follow a
     // symlinked default socket: clients reach whatever it points at.
@@ -1553,6 +1570,7 @@ async fn serve_claimed_socket(
                                         .unwrap()
                                         .insert(sid.to_owned());
                                     begin_keep_visible(&req, &reg.private_transport_id(sid));
+                                    begin_tag(&req, &reg.private_transport_id(sid));
                                 }
                                 let resp = DaemonResponse::ok(
                                     serde_json::json!({"session_begin": true})
@@ -1608,6 +1626,8 @@ async fn serve_claimed_socket(
                         active_proxy_sessions().lock().unwrap().remove(&sid);
                         reg.end_transport_sessions(&sid);
                         end_keep_visible(&reg.private_transport_id(&sid));
+                        cua_driver_core::human_control::CONTROL
+                            .forget_transport(&reg.private_transport_id(&sid));
                     }
                     if let Some(connection) = trusted_session {
                         detach_trusted_connection(&trusted_resume_registry, connection).await;
@@ -2383,6 +2403,7 @@ async fn serve_claimed_socket(
                                         .unwrap()
                                         .insert(sid.to_owned());
                                     begin_keep_visible(&req, &reg.private_transport_id(sid));
+                                    begin_tag(&req, &reg.private_transport_id(sid));
                                 }
                                 let resp = DaemonResponse::ok(
                                     serde_json::json!({"session_begin": true})
@@ -2427,6 +2448,8 @@ async fn serve_claimed_socket(
                         active_proxy_sessions().lock().unwrap().remove(&sid);
                         reg.end_transport_sessions(&sid);
                         end_keep_visible(&reg.private_transport_id(&sid));
+                        cua_driver_core::human_control::CONTROL
+                            .forget_transport(&reg.private_transport_id(&sid));
                     }
                     if let Some(connection) = trusted_session {
                         detach_trusted_connection(&trusted_resume_registry, connection).await;

@@ -58,6 +58,9 @@ pub const MAX_MESSAGE_CHARS: usize = 500;
 /// stops; the oldest is forgotten first.
 const MAX_TRACKED_SESSIONS: usize = 512;
 
+/// Longest tag kept for an MCP connection (Agent Watch's are short ids).
+const MAX_TAG_CHARS: usize = 128;
+
 /// Tools an agent may still call while the person holds its window: they
 /// neither act on a window nor show one.
 const ALWAYS_ALLOWED: &[&str] = &[
@@ -277,6 +280,17 @@ pub struct HeldView {
     pub asks_until_ms: Option<u64>,
 }
 
+/// Where an agent session works now, for the viewer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AgentWindowView {
+    pub pid: i64,
+    pub window_id: u64,
+    /// The tag of the MCP connection its calls came through.
+    pub tag: Option<String>,
+    /// Milliseconds since its last call there.
+    pub idle_ms: u64,
+}
+
 /// The window a call names: a pid, and a window id when it has one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Target {
@@ -290,6 +304,13 @@ fn target_of(args: &Value) -> Option<Target> {
     Some(Target { pid, window_id })
 }
 
+/// The MCP connection a stamped call came through.
+fn transport_key(args: &Value) -> Option<&str> {
+    args.get("_transport_session_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+}
+
 /// The session a call belongs to, as its agent cursor is keyed: the stamped
 /// `session`, else the trusted `_session_id`.
 pub fn session_key(args: &Value) -> Option<&str> {
@@ -300,11 +321,26 @@ pub fn session_key(args: &Value) -> Option<&str> {
     })
 }
 
+/// Where one agent session last acted.
+#[derive(Clone, Debug)]
+struct Seen {
+    window: WindowRef,
+    /// The call's place among all calls.
+    clock: u64,
+    /// When, so a window counts as in use only for a while.
+    at: Instant,
+    /// The MCP connection the call came through.
+    transport: Option<String>,
+}
+
 #[derive(Default)]
 struct Control {
     held: Vec<Held>,
-    /// Where each agent session last acted, and when (a counter).
-    last_window: HashMap<String, (WindowRef, u64)>,
+    /// Where each agent session last acted.
+    last_window: HashMap<String, Seen>,
+    /// The tag each MCP connection's proxy was started with: Agent Watch
+    /// tags each task's agent, to learn where it works and end its turn there.
+    tags: HashMap<String, String>,
     clock: u64,
 }
 
@@ -325,15 +361,22 @@ impl Control {
         })
     }
 
-    fn note(&mut self, session: &str, window: WindowRef) {
+    fn note(&mut self, session: &str, window: WindowRef, transport: Option<&str>) {
         self.clock += 1;
-        self.last_window
-            .insert(session.to_owned(), (window, self.clock));
+        self.last_window.insert(
+            session.to_owned(),
+            Seen {
+                window,
+                clock: self.clock,
+                at: Instant::now(),
+                transport: transport.map(str::to_owned),
+            },
+        );
         if self.last_window.len() > MAX_TRACKED_SESSIONS {
             if let Some(oldest) = self
                 .last_window
                 .iter()
-                .min_by_key(|(_, (_, at))| *at)
+                .min_by_key(|(_, seen)| seen.clock)
                 .map(|(session, _)| session.clone())
             {
                 self.last_window.remove(&oldest);
@@ -344,7 +387,7 @@ impl Control {
     fn sessions_at(&self, window: WindowRef) -> BTreeSet<String> {
         self.last_window
             .iter()
-            .filter(|(_, (last, _))| *last == window)
+            .filter(|(_, seen)| seen.window == window)
             .map(|(session, _)| session.clone())
             .collect()
     }
@@ -423,7 +466,11 @@ impl ControlState {
                             }),
                         ) = (session, target)
                         {
-                            control.note(session, WindowRef { pid, window_id });
+                            control.note(
+                                session,
+                                WindowRef { pid, window_id },
+                                transport_key(args),
+                            );
                         }
                         None
                     }
@@ -462,7 +509,8 @@ impl ControlState {
     }
 
     /// The person touched `window` in the viewer without operating it yet:
-    /// the agent's next action on it waits for their answer.
+    /// the agent's next action on it waits for their answer. Touching it again
+    /// while the question is open starts the wait over.
     pub fn touch(&self, window: WindowRef) -> HeldView {
         let now = Instant::now();
         let view = {
@@ -470,9 +518,14 @@ impl ControlState {
             control.settle(now);
             let until = now + ASK_WINDOW;
             let held = control.hold(window, Holder::Asking { until });
-            if held.holder == Holder::Released {
-                held.holder = Holder::Asking { until };
-                held.since_ms = unix_ms();
+            match &mut held.holder {
+                Holder::Released => {
+                    held.holder = Holder::Asking { until };
+                    held.since_ms = unix_ms();
+                }
+                // Touched again while being asked: the wait starts over.
+                Holder::Asking { until: open } => *open = until,
+                Holder::Person | Holder::HandedOff { .. } => {}
             }
             held.view(now)
         };
@@ -637,10 +690,134 @@ impl ControlState {
 
     /// The window `session` last acted on.
     pub fn last_window(&self, session: &str) -> Option<WindowRef> {
-        self.lock()
+        self.lock().last_window.get(session).map(|seen| seen.window)
+    }
+
+    /// Whoever started the proxy of MCP connection `transport` tagged it
+    /// (Agent Watch tags each task's agent): [`Self::agent_windows`] names the
+    /// tag, and [`Self::agent_done`] ends that agent's turn by it.
+    pub fn tag_transport(&self, transport: &str, tag: &str) {
+        let tag: String = tag.trim().chars().take(MAX_TAG_CHARS).collect();
+        if transport.is_empty() || tag.is_empty() {
+            return;
+        }
+        self.lock().tags.insert(transport.to_owned(), tag);
+    }
+
+    /// MCP connection `transport` closed: its tag goes. (Its sessions end
+    /// through [`Self::forget_session`].)
+    pub fn forget_transport(&self, transport: &str) {
+        self.lock().tags.remove(transport);
+    }
+
+    /// The window each agent session works in now, latest first, with the tag
+    /// of the connection its calls came through.
+    pub fn agent_windows(&self) -> Vec<AgentWindowView> {
+        let now = Instant::now();
+        let control = self.lock();
+        let mut seen: Vec<&Seen> = control.last_window.values().collect();
+        seen.sort_by(|a, b| b.clock.cmp(&a.clock));
+        seen.into_iter()
+            .map(|seen| AgentWindowView {
+                pid: seen.window.pid,
+                window_id: seen.window.window_id,
+                tag: seen
+                    .transport
+                    .as_ref()
+                    .and_then(|transport| control.tags.get(transport))
+                    .cloned(),
+                idle_ms: now.saturating_duration_since(seen.at).as_millis() as u64,
+            })
+            .collect()
+    }
+
+    /// The turn of the agent tagged `tag` is over: its sessions no longer work
+    /// in their windows, so the person's input there pauses nothing, and a
+    /// question still open on one of them goes unless another agent works
+    /// there. Returns its connections, whose enlarged windows go back too.
+    pub fn agent_done(&self, tag: &str) -> Vec<String> {
+        let transports = {
+            let mut control = self.lock();
+            let transports: Vec<String> = control
+                .tags
+                .iter()
+                .filter(|(_, tagged)| tagged.as_str() == tag)
+                .map(|(transport, _)| transport.clone())
+                .collect();
+            let mut left = Vec::new();
+            control.last_window.retain(|_, seen| {
+                let done = seen
+                    .transport
+                    .as_ref()
+                    .is_some_and(|transport| transports.contains(transport));
+                if done {
+                    left.push(seen.window);
+                }
+                !done
+            });
+            let still: Vec<WindowRef> = control.last_window.values().map(|s| s.window).collect();
+            control.held.retain(|held| {
+                !(matches!(held.holder, Holder::Asking { .. })
+                    && left.contains(&held.window)
+                    && !still.contains(&held.window))
+            });
+            transports
+        };
+        self.changed();
+        transports
+    }
+
+    /// Whether the agent's next action on `window` waits for the person's
+    /// answer now.
+    pub fn asking_on(&self, window: WindowRef) -> bool {
+        let mut control = self.lock();
+        control.settle(Instant::now());
+        control
+            .held
+            .iter()
+            .any(|held| held.window == window && matches!(held.holder, Holder::Asking { .. }))
+    }
+
+    /// The window each agent session works in now, each once: the last one it
+    /// called a tool on, if that was within `within` or `still_used` says its
+    /// turn still runs there. A window it only glanced at before going back to
+    /// its own is not one of them.
+    pub fn windows_in_use(
+        &self,
+        within: Duration,
+        still_used: impl Fn(&WindowRef) -> bool,
+    ) -> Vec<WindowRef> {
+        let now = Instant::now();
+        let control = self.lock();
+        let mut windows: Vec<WindowRef> = control
             .last_window
-            .get(session)
-            .map(|(window, _)| *window)
+            .values()
+            .filter(|seen| {
+                now.saturating_duration_since(seen.at) <= within || still_used(&seen.window)
+            })
+            .map(|seen| seen.window)
+            .collect();
+        windows.sort_by_key(|window| (window.pid, window.window_id));
+        windows.dedup();
+        windows
+    }
+
+    /// The person's own input reached `window`, which an agent works in: ask
+    /// whether they are taking over, as [`Self::touch`] does, unless they
+    /// already hold it or it was handed to them. Another press while the
+    /// question is open starts its wait again, so the agent stays paused while
+    /// they keep using the window. Returns whether the agent now waits.
+    pub fn person_input(&self, window: WindowRef) -> bool {
+        {
+            let control = self.lock();
+            if control.held.iter().any(|held| {
+                held.window == window && !matches!(held.holder, Holder::Asking { .. })
+            }) {
+                return false;
+            }
+        }
+        self.touch(window);
+        true
     }
 
     /// Every held window, for the viewer.
@@ -964,6 +1141,124 @@ mod tests {
         act(&state, "agent", W).await.unwrap();
         assert!(started.elapsed() >= ASK_WINDOW);
         assert!(state.views().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_press_of_the_person_starts_the_wait_over() {
+        let state = std::sync::Arc::new(ControlState::new());
+        act(&state, "agent", W).await.unwrap();
+        let started = tokio::time::Instant::now();
+        assert!(state.person_input(W));
+        let waiting = tokio::spawn({
+            let state = state.clone();
+            async move { act(&state, "agent", W).await }
+        });
+        // They keep using the window: 8 s, then another press.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert!(state.person_input(W));
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert!(!waiting.is_finished(), "still paused 16 s in");
+        waiting.await.unwrap().unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(8) + ASK_WINDOW);
+        assert!(state.views().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_person_s_input_does_not_reopen_a_window_they_hold() {
+        let state = ControlState::new();
+        act(&state, "agent", W).await.unwrap();
+        state.take(W);
+        assert!(!state.person_input(W), "they hold it: nothing to ask");
+        assert_eq!(state.views()[0].state, "person");
+        state.release(W);
+        assert!(!state.person_input(W), "handed back, the agent claims it first");
+        assert_eq!(state.views()[0].state, "released");
+        // A window nobody holds gets the question.
+        assert!(state.person_input(OTHER));
+        assert_eq!(
+            state
+                .views()
+                .iter()
+                .find(|held| held.window_id == OTHER.window_id)
+                .unwrap()
+                .state,
+            "asking"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_s_window_is_the_one_it_works_in_now() {
+        let state = ControlState::new();
+        let minute = Duration::from_secs(60);
+        let never = |_: &WindowRef| false;
+        act(&state, "agent", W).await.unwrap();
+        act(&state, "second", W).await.unwrap();
+        act(&state, "other", OTHER).await.unwrap();
+        assert_eq!(state.windows_in_use(minute, never), vec![W, OTHER]);
+        // A glance at another window, then back: only the window it went back to.
+        act(&state, "agent", OTHER).await.unwrap();
+        act(&state, "agent", W).await.unwrap();
+        state.forget_session("second");
+        state.forget_session("other");
+        assert_eq!(state.windows_in_use(minute, never), vec![W]);
+        // A long think: past the minute, the window counts while its turn still runs there.
+        tokio::time::sleep(Duration::from_secs(75)).await;
+        assert!(state.windows_in_use(minute, never).is_empty());
+        assert_eq!(state.windows_in_use(minute, |w| *w == W), vec![W]);
+        state.forget_session("agent");
+        assert!(state.windows_in_use(minute, |_| true).is_empty());
+    }
+
+    fn through(window: WindowRef, transport: &str) -> Value {
+        json!({ "pid": window.pid, "window_id": window.window_id, "_transport_session_id": transport })
+    }
+
+    #[tokio::test]
+    async fn a_tagged_agent_s_window_is_known_by_its_tag_until_its_turn_ends() {
+        let state = ControlState::new();
+        state.tag_transport("conn-a", "task-1");
+        state.admit("click", Some("a"), &through(W, "conn-a")).await.unwrap();
+        state.admit("click", Some("b"), &through(OTHER, "conn-b")).await.unwrap();
+        let windows = state.agent_windows();
+        let seen: Vec<(u64, Option<&str>)> = windows
+            .iter()
+            .map(|w| (w.window_id, w.tag.as_deref()))
+            .collect();
+        // Latest first; an untagged connection has no tag.
+        assert_eq!(seen, vec![(OTHER.window_id, None), (W.window_id, Some("task-1"))]);
+        // The person pressed in W; then the agent's turn ends: the question goes
+        // with it, and W is no longer an agent's window.
+        state.touch(W);
+        assert_eq!(state.agent_done("task-1"), vec!["conn-a".to_owned()]);
+        assert!(!state.asking_on(W));
+        assert_eq!(state.windows_in_use(Duration::from_secs(60), |_| false), vec![OTHER]);
+        // A tag no connection has ends nothing.
+        assert!(state.agent_done("task-2").is_empty());
+        assert_eq!(state.agent_windows().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ending_a_turn_keeps_the_question_on_a_window_another_agent_works_in() {
+        let state = ControlState::new();
+        state.tag_transport("conn-a", "task-1");
+        state.admit("click", Some("a"), &through(W, "conn-a")).await.unwrap();
+        state.admit("click", Some("b"), &through(W, "conn-b")).await.unwrap();
+        state.touch(W);
+        state.agent_done("task-1");
+        assert!(state.asking_on(W));
+        assert_eq!(state.agent_windows().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_s_tag_goes_and_a_blank_one_is_not_kept() {
+        let state = ControlState::new();
+        state.tag_transport("conn-a", "task-1");
+        state.tag_transport("conn-b", "   ");
+        state.forget_transport("conn-a");
+        state.admit("click", Some("a"), &through(W, "conn-a")).await.unwrap();
+        state.admit("click", Some("b"), &through(OTHER, "conn-b")).await.unwrap();
+        assert!(state.agent_windows().iter().all(|w| w.tag.is_none()));
+        assert!(state.agent_done("task-1").is_empty());
     }
 
     #[tokio::test]

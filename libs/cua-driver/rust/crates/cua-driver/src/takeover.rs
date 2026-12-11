@@ -48,6 +48,8 @@ const METHODS: &[&str] = &[
     "human_watch",
     "human_call",
     "return_window",
+    "agent_windows",
+    "agent_done",
 ];
 
 /// What the person can do through a viewer: read the window, and use it.
@@ -158,6 +160,18 @@ pub(crate) async fn handle(
             }
             None => DaemonResponse::err("name the window with pid and window_id", DATA),
         },
+        // Where each agent works now, with the tag its proxy's starter gave it
+        // (Agent Watch tags each task's agent, whatever tools it calls).
+        "agent_windows" => DaemonResponse::ok(json!({ "windows": CONTROL.agent_windows() })),
+        "agent_done" => match args
+            .get("tag")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+        {
+            Some(tag) => agent_done(tag.to_owned()).await,
+            None => DaemonResponse::err("agent_done: name the agent's tag", DATA),
+        },
         other => DaemonResponse::err(format!("Unknown method: {other}"), USAGE),
     }
 }
@@ -192,6 +206,30 @@ async fn return_window(window: WindowRef, only_if_moved: bool) -> DaemonResponse
         let _ = (window, only_if_moved);
         DaemonResponse::ok(json!({ "returned": null }))
     }
+}
+
+/// The turn of the agent tagged `tag` is over (the viewer says so): its
+/// windows stop counting as an agent's, so the person's input there pauses
+/// nothing, and each window enlarged for it goes back where it was.
+async fn agent_done(tag: String) -> DaemonResponse {
+    let connections = CONTROL.agent_done(&tag);
+    #[cfg(target_os = "macos")]
+    let returned: Vec<Value> = {
+        let ended = connections.clone();
+        tokio::task::spawn_blocking(move || {
+            platform_macos::keep_visible::give_back_where(|transport| {
+                ended.iter().any(|ended| ended == transport)
+            })
+        })
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(pid, window_id, outcome)| json!({ "pid": pid, "window_id": window_id, "returned": outcome }))
+        .collect()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let returned: Vec<Value> = Vec::new();
+    DaemonResponse::ok(json!({ "connections": connections.len(), "returned": returned }))
 }
 
 /// How long a `human_watch` keeps the window watched.
@@ -295,6 +333,218 @@ async fn human_call(
         Ok(result) => DaemonResponse::ok(result),
         Err(error) => DaemonResponse::err(error, 1),
     }
+}
+
+/// How long after an agent's last call its window counts as in use, when no
+/// enlarged frame says its turn still runs (thinking between calls rarely
+/// lasts this).
+#[cfg(target_os = "macos")]
+const IN_USE_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Starts watching for the person's own presses on the windows agents work in
+/// (once per process). Using one asks whether the person is taking it over:
+/// the agent's next action waits, as after a viewer's `human_touch`, and each
+/// further press starts the wait over. Unanswered, the agent goes on once they
+/// stop for the question's wait.
+///
+/// Using means pressing on what the window shows, scrolling it, or typing into
+/// it. Handling the window does not count: pressing its title bar, an empty
+/// toolbar or a window button, dragging or sizing it (a press that turns into
+/// one lets its question go), or leaving it with a shortcut (Command-Tab).
+#[cfg(target_os = "macos")]
+pub(crate) fn watch_person_input() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("person-input".into())
+            .spawn(person_input_loop);
+        if let Err(error) = spawned {
+            eprintln!("cua-driver: could not watch for the person's input: {error}");
+        }
+    });
+}
+
+/// A press that asked the question, while its button is down: if its window
+/// moves or changes size meanwhile, the press was dragging it.
+#[cfg(target_os = "macos")]
+struct HeldPress {
+    window: WindowRef,
+    frame: [f64; 4],
+    at: std::time::Instant,
+}
+
+/// A key typed with Command held: it counts once Command is up, if its window
+/// is still the one in front then.
+#[cfg(target_os = "macos")]
+struct Shortcut {
+    window: WindowRef,
+    at: std::time::Instant,
+    up: Option<std::time::Instant>,
+}
+
+#[cfg(target_os = "macos")]
+fn same_frame(a: &[f64; 4], b: &[f64; 4]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1.0)
+}
+
+#[cfg(target_os = "macos")]
+fn window_ref(pid: i32, window_id: u32) -> WindowRef {
+    WindowRef {
+        pid: pid.into(),
+        window_id: window_id.into(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn native(window: WindowRef) -> Option<(i32, u32)> {
+    Some((i32::try_from(window.pid).ok()?, u32::try_from(window.window_id).ok()?))
+}
+
+#[cfg(target_os = "macos")]
+fn person_input_loop() {
+    use platform_macos::person_input::{
+        command_down, focus_elsewhere, key_window, left_button_down, pointer, spot_at,
+        window_frame, window_under, PressKind, PressWatch, Spot,
+    };
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    const ACTIVE_POLL: Duration = Duration::from_millis(100);
+    const IDLE_POLL: Duration = Duration::from_millis(300);
+    // Longest a held press is watched for dragging its window.
+    const LONGEST_PRESS: Duration = Duration::from_secs(30);
+    // Longest a shortcut waits for Command to come up.
+    const LONGEST_SHORTCUT: Duration = Duration::from_secs(5);
+    // After Command comes up, the time an app switch takes to show.
+    const SWITCH_SETTLES: Duration = Duration::from_millis(150);
+
+    let mut presses = PressWatch::new();
+    // Each agent window's frame at the last look: a press on one that has
+    // moved since is dragging it.
+    let mut frames: HashMap<WindowRef, [f64; 4]> = HashMap::new();
+    let mut held_press: Option<HeldPress> = None;
+    let mut shortcut: Option<Shortcut> = None;
+    loop {
+        let in_use = windows_in_use();
+        if in_use.is_empty() {
+            presses.skip();
+            frames.clear();
+            held_press = None;
+            shortcut = None;
+            std::thread::sleep(IDLE_POLL);
+            continue;
+        }
+        let now = Instant::now();
+
+        if let Some(press) = &held_press {
+            let moved = native(press.window)
+                .and_then(|(_, window_id)| window_frame(window_id))
+                .is_some_and(|frame| !same_frame(&frame, &press.frame));
+            if moved {
+                if CONTROL.let_agent_continue(press.window).is_ok() {
+                    eprintln!(
+                        "cua-driver: the person dragged window {} instead of using it; its agent goes on",
+                        press.window.window_id
+                    );
+                }
+                held_press = None;
+            } else if !left_button_down() || now.duration_since(press.at) > LONGEST_PRESS {
+                held_press = None;
+            }
+        }
+
+        if let Some(key) = &mut shortcut {
+            if !command_down() || now.duration_since(key.at) > LONGEST_SHORTCUT {
+                let up = *key.up.get_or_insert(now);
+                if now.duration_since(up) >= SWITCH_SETTLES {
+                    let window = key.window;
+                    shortcut = None;
+                    let still_in_front = native(window).is_some_and(|(pid, window_id)| {
+                        key_window(&[(pid, window_id)]) == Some((pid, window_id))
+                            && !focus_elsewhere(pid)
+                    });
+                    if still_in_front && in_use.contains(&window) && CONTROL.person_input(window) {
+                        eprintln!(
+                            "cua-driver: the person typed into window {}; its agent waits for their answer",
+                            window.window_id
+                        );
+                    }
+                }
+            }
+        }
+
+        for kind in presses.poll() {
+            match kind {
+                PressKind::Mouse | PressKind::Scroll => {
+                    let Some((x, y)) = pointer() else { continue };
+                    let Some((pid, window_id)) = window_under(x, y) else {
+                        continue;
+                    };
+                    let window = window_ref(pid, window_id);
+                    if !in_use.contains(&window) {
+                        continue;
+                    }
+                    let frame = window_frame(window_id);
+                    let dragging = kind == PressKind::Mouse
+                        && frame.is_some_and(|now| {
+                            frames.get(&window).is_some_and(|before| !same_frame(&now, before))
+                        });
+                    if dragging || spot_at(pid, x, y) == Some(Spot::Frame) {
+                        continue;
+                    }
+                    let opened = !CONTROL.asking_on(window);
+                    if CONTROL.person_input(window) {
+                        eprintln!(
+                            "cua-driver: the person used window {window_id} (pid {pid}) by {kind:?}; its agent waits for their answer"
+                        );
+                        if kind == PressKind::Mouse && opened && left_button_down() {
+                            if let Some(frame) = frame {
+                                held_press = Some(HeldPress { window, frame, at: now });
+                            }
+                        }
+                    }
+                }
+                PressKind::Key => {
+                    let candidates: Vec<(i32, u32)> =
+                        in_use.iter().copied().filter_map(native).collect();
+                    let Some((pid, window_id)) = key_window(&candidates) else {
+                        continue;
+                    };
+                    if focus_elsewhere(pid) {
+                        continue;
+                    }
+                    let window = window_ref(pid, window_id);
+                    if command_down() {
+                        shortcut = Some(Shortcut { window, at: now, up: None });
+                    } else if CONTROL.person_input(window) {
+                        eprintln!(
+                            "cua-driver: the person typed into window {window_id} (pid {pid}); its agent waits for their answer"
+                        );
+                    }
+                }
+            }
+        }
+
+        frames = in_use
+            .iter()
+            .filter_map(|&window| Some((window, window_frame(native(window)?.1)?)))
+            .collect();
+        std::thread::sleep(ACTIVE_POLL);
+    }
+}
+
+/// The window each agent works in now: its last one, while it called a tool
+/// there lately or its turn still runs there (the window is still enlarged
+/// for it).
+#[cfg(target_os = "macos")]
+fn windows_in_use() -> Vec<WindowRef> {
+    let lent: Vec<WindowRef> = platform_macos::keep_visible::lent_windows()
+        .into_iter()
+        .map(|(pid, window_id)| WindowRef {
+            pid: pid.into(),
+            window_id: window_id.into(),
+        })
+        .collect();
+    CONTROL.windows_in_use(IN_USE_FOR, |window| lent.contains(window))
 }
 
 #[cfg(test)]

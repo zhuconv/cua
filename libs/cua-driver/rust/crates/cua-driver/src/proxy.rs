@@ -657,15 +657,30 @@ fn proxy_knows_tool(cached_tools_list: &serde_json::Value, name: &str) -> bool {
 /// On EOF/error (daemon-side close, broken pipe), this future completes and
 /// its supervisor closes the MCP proxy. Per-call connections must never keep
 /// serving the ended identity. Startup connection failures follow the same path.
-/// `session_begin`'s arguments: `keep_visible: "fill"` when whoever started this
-/// proxy set CUA_DRIVER_KEEP_VISIBLE=fill (Agent Watch does for its tasks). The
-/// daemon then enlarges each window this session reads to its display's usable
-/// area, so the person's windows never cover all of it, and puts it back later.
+/// `session_begin`'s arguments, from whoever started this proxy (Agent Watch
+/// sets both for its tasks):
+///
+/// * `keep_visible: "fill"` for CUA_DRIVER_KEEP_VISIBLE=fill. The daemon then
+///   enlarges each window this session reads to its display's usable area, so
+///   the person's windows never cover all of it, and puts it back later.
+/// * `tag` for CUA_DRIVER_SESSION_TAG. The daemon reports this connection's
+///   windows under it, and ends the agent's turn there by it.
 fn session_begin_args() -> Option<serde_json::Value> {
-    std::env::var("CUA_DRIVER_KEEP_VISIBLE")
-        .ok()
-        .filter(|value| value.trim().eq_ignore_ascii_case("fill"))
-        .map(|_| serde_json::json!({ "keep_visible": "fill" }))
+    begin_args(
+        std::env::var("CUA_DRIVER_KEEP_VISIBLE").ok().as_deref(),
+        std::env::var("CUA_DRIVER_SESSION_TAG").ok().as_deref(),
+    )
+}
+
+fn begin_args(keep_visible: Option<&str>, tag: Option<&str>) -> Option<serde_json::Value> {
+    let mut args = serde_json::Map::new();
+    if keep_visible.is_some_and(|value| value.trim().eq_ignore_ascii_case("fill")) {
+        args.insert("keep_visible".into(), "fill".into());
+    }
+    if let Some(tag) = tag.map(str::trim).filter(|tag| !tag.is_empty()) {
+        args.insert("tag".into(), tag.into());
+    }
+    (!args.is_empty()).then_some(serde_json::Value::Object(args))
 }
 
 async fn run_control_connection(
@@ -1181,6 +1196,17 @@ fn daemon_response_to_tool_result(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_begin_carries_keep_visible_and_the_tag_its_starter_set() {
+        assert_eq!(begin_args(None, None), None);
+        assert_eq!(begin_args(Some("off"), Some("  ")), None);
+        assert_eq!(
+            begin_args(Some(" FILL "), Some(" agentwatch-t3 ")),
+            Some(serde_json::json!({ "keep_visible": "fill", "tag": "agentwatch-t3" }))
+        );
+        assert_eq!(begin_args(None, Some("t")), Some(serde_json::json!({ "tag": "t" })));
+    }
+
     use super::*;
 
     #[tokio::test]

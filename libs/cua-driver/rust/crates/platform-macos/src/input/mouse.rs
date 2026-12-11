@@ -76,7 +76,10 @@ fn dispatch_mouse_event(route: PostRoute, pid: i32, event: &CGEvent) {
             crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, false);
         }
         PostRoute::PublicPid => event.post_to_pid(pid as libc::pid_t),
-        PostRoute::Hid => event.post(core_graphics::event::CGEventTapLocation::HID),
+        PostRoute::Hid => {
+            crate::person_input::note_own_hid_post();
+            event.post(core_graphics::event::CGEventTapLocation::HID)
+        }
         PostRoute::SkyLightAndPublic => {
             crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, false);
             event.post_to_pid(pid as libc::pid_t);

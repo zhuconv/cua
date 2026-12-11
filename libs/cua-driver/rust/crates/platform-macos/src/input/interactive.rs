@@ -473,6 +473,7 @@ impl NativeInputState {
         unsafe { CGEventSetLocation(event.as_ptr().cast(), point.x, point.y) };
 
         if self.is_foreground() {
+            crate::person_input::note_own_hid_post();
             event.post(CGEventTapLocation::HID);
         } else {
             super::mouse::post_mouse_event(
@@ -512,6 +513,7 @@ impl NativeInputState {
 
     fn post_keyboard(&self, event: &CGEvent) {
         if self.is_foreground() {
+            crate::person_input::note_own_hid_post();
             event.post(CGEventTapLocation::HID);
         } else {
             super::keyboard::post_keyboard_event(self.config.pid, event);
@@ -526,6 +528,7 @@ impl NativeInputState {
         click: bool,
     ) {
         if self.is_foreground() {
+            crate::person_input::note_own_hid_post();
             event.post(CGEventTapLocation::HID);
         } else {
             super::mouse::post_mouse_event(

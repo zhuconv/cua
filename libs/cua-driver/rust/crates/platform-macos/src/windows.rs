@@ -222,6 +222,75 @@ pub(crate) fn on_screen_windows_any_layer() -> Vec<WindowInfo> {
     .windows
 }
 
+/// The window a press of the person's at global point `(x, y)` lands in, as
+/// `(pid, window_id)`: the front-most on-screen window there that takes
+/// presses. Fully transparent windows, those of `skip_pid` (the driver's own
+/// overlays) and the system's click-through layers are looked through: Control
+/// Center keeps an invisible window at layer 23 over a third of the screen, and
+/// the menu bar's layers never reach a normal window's frame.
+pub fn window_at_point(x: f64, y: f64, skip_pid: i32) -> Option<(i32, u32)> {
+    use core_foundation::{
+        array::CFArray,
+        base::{CFTypeRef, TCFType},
+    };
+    let raw_ref = unsafe {
+        CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID,
+        )
+    };
+    if raw_ref.is_null() {
+        return None;
+    }
+    let raw: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw_ref as _) };
+    let front_to_back: Vec<WindowDescription> = raw
+        .iter()
+        .filter_map(|item| parse_description(*item))
+        .collect();
+    first_window_at(&front_to_back, x, y, skip_pid)
+}
+
+/// The Dock's window level.
+const DOCK_LAYER: i32 = 20;
+/// Pop-up and context menus.
+const POP_UP_MENU_LAYER: i32 = 101;
+
+/// Whether a visible window at `layer` receives the presses made on it:
+/// normal windows, floating panels, modal panels, the Dock and menus.
+fn takes_presses(layer: i32) -> bool {
+    (0..=MODAL_PANEL_LAYER).contains(&layer) || layer == DOCK_LAYER || layer == POP_UP_MENU_LAYER
+}
+
+fn first_window_at(
+    front_to_back: &[WindowDescription],
+    x: f64,
+    y: f64,
+    skip_pid: i32,
+) -> Option<(i32, u32)> {
+    front_to_back
+        .iter()
+        .find(|window| {
+            window.pid != skip_pid
+                && window.alpha > 0.0
+                && takes_presses(window.layer)
+                && x >= window.bounds.x
+                && x < window.bounds.x + window.bounds.width
+                && y >= window.bounds.y
+                && y < window.bounds.y + window.bounds.height
+        })
+        .map(|window| (window.pid, window.window_id))
+}
+
+/// `pid`'s front-most on-screen normal window: the one its key presses go to
+/// while it is the frontmost app.
+pub fn front_window_of(pid: i32) -> Option<u32> {
+    pid_on_screen_windows_any_layer(pid)
+        .into_iter()
+        .filter(|window| window.layer == 0)
+        .min_by_key(|window| window.z_index.unwrap_or(usize::MAX))
+        .map(|window| window.window_id)
+}
+
 /// The popup or menu of `pid` drawn over `target` at screen point `(x, y)`,
 /// if one is.
 ///
@@ -1059,6 +1128,44 @@ mod tests {
         assert!(LayerFilter::ZeroAndModalPanels.admits(&window(0, 0.0, 4.0, 4.0, "")));
         assert!(!LayerFilter::ZeroOnly.admits(&panel(MODAL_PANEL_LAYER)));
         assert!(LayerFilter::AnyLayer.admits(&panel(101)));
+    }
+
+    #[test]
+    fn a_press_lands_in_the_front_window_that_takes_presses() {
+        let window = |id: u32, pid: i32, layer: i32, alpha: f64, x: f64, y: f64, width: f64, height: f64| {
+            WindowDescription {
+                window_id: id,
+                pid,
+                app_name: "App".into(),
+                title: String::new(),
+                bounds: WindowBounds { x, y, width, height },
+                layer,
+                is_on_screen: true,
+                alpha,
+            }
+        };
+        // Front to back, as on 2026-12-11: Control Center's invisible layer-23
+        // window, the driver's own cursor overlay, a floating watch bar, the
+        // agent's window filling the screen, and the person's window behind it.
+        let screen = [
+            window(1, 10, 23, 1.0, 769.0, 0.0, 458.0, 878.0),
+            window(2, 99, 1000, 1.0, 0.0, 0.0, 1440.0, 900.0),
+            window(3, 30, 3, 1.0, 500.0, 800.0, 440.0, 44.0),
+            window(4, 40, 0, 1.0, 0.0, 29.0, 1440.0, 871.0),
+            window(5, 50, 0, 1.0, 100.0, 100.0, 800.0, 600.0),
+        ];
+        let at = |x, y| first_window_at(&screen, x, y, 99);
+        assert_eq!(at(900.0, 400.0), Some((40, 4)), "looks through Control Center");
+        assert_eq!(at(600.0, 820.0), Some((30, 3)), "a press on the watch bar is the bar's");
+        assert_eq!(at(200.0, 200.0), Some((40, 4)), "the front window, not the one behind");
+        assert_eq!(at(10.0, 10.0), None, "the menu bar holds no window that takes presses");
+        // A transparent window is looked through; the Dock and menus are not.
+        let dock = [window(6, 60, 20, 1.0, 0.0, 850.0, 1440.0, 50.0), window(4, 40, 0, 1.0, 0.0, 29.0, 1440.0, 871.0)];
+        assert_eq!(first_window_at(&dock, 700.0, 870.0, 99), Some((60, 6)));
+        let menu = [window(7, 40, 101, 1.0, 300.0, 300.0, 200.0, 300.0), window(4, 40, 0, 1.0, 0.0, 29.0, 1440.0, 871.0)];
+        assert_eq!(first_window_at(&menu, 350.0, 350.0, 99), Some((40, 7)));
+        let clear = [window(8, 70, 0, 0.0, 0.0, 0.0, 1440.0, 900.0), window(4, 40, 0, 1.0, 0.0, 29.0, 1440.0, 871.0)];
+        assert_eq!(first_window_at(&clear, 350.0, 350.0, 99), Some((40, 4)));
     }
 
     /// Every per-window lookup must agree with the enumeration it replaced,

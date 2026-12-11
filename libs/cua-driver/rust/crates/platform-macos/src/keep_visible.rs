@@ -87,6 +87,18 @@ pub fn forget(transport: &str) {
     restore_later(lent);
 }
 
+/// The windows enlarged for an agent right now, as `(pid, window_id)`: its
+/// turn is still running (they go back when it ends).
+pub fn lent_windows() -> Vec<(i32, u32)> {
+    state().as_ref().map_or_else(Vec::new, |state| {
+        state
+            .lent
+            .iter()
+            .map(|(window_id, lent)| (lent.pid, *window_id))
+            .collect()
+    })
+}
+
 fn take_lent(state: &mut State, matches: impl Fn(&Lent) -> bool) -> Vec<(u32, Lent)> {
     let ids: Vec<u32> = state
         .lent
@@ -136,6 +148,23 @@ pub fn give_back(pid: i32, window_id: u32) -> Option<&'static str> {
         lent
     };
     Some(restore(window_id, &lent))
+}
+
+/// Give back now every window enlarged for a session `ended` picks: the
+/// viewer ends a tagged agent's turn, whatever windows it read. A later read in
+/// the same session enlarges a window again. Each window's pid, id and what
+/// became of it.
+pub fn give_back_where(ended: impl Fn(&str) -> bool) -> Vec<(i32, u32, &'static str)> {
+    let lent = {
+        let mut guard = state();
+        let Some(state) = guard.as_mut() else {
+            return Vec::new();
+        };
+        take_lent(state, |lent| ended(&lent.transport))
+    };
+    lent.into_iter()
+        .map(|(window_id, lent)| (lent.pid, window_id, restore(window_id, &lent)))
+        .collect()
 }
 
 /// The person hands a window back after a takeover. Left as the agent had it,

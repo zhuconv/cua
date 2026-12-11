@@ -425,6 +425,7 @@ fn post_hid_key(event: &CGEvent) {
     if hid_sink::record() {
         return;
     }
+    crate::person_input::note_own_hid_post();
     event.post(core_graphics::event::CGEventTapLocation::HID);
 }
 
