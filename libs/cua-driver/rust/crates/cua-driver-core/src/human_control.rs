@@ -29,8 +29,15 @@
 //!   again ([`ControlState::claim`]). Nothing times out by itself.
 //! * Nothing the person does reaches the agent: their calls run in the
 //!   viewer's session, and refusals and claims name the window only.
+//!
+//! A session works in the window it last called a tool on, a call that names
+//! its element only by `element_token` counting at the token's window. A
+//! lookup that searches several windows of an app for an element makes only
+//! one of them the agent's ([`search`]).
 
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -298,10 +305,68 @@ struct Target {
     window_id: Option<u64>,
 }
 
-fn target_of(args: &Value) -> Option<Target> {
-    let pid = args.get("pid").and_then(Value::as_i64)?;
-    let window_id = args.get("window_id").and_then(Value::as_u64);
-    Some(Target { pid, window_id })
+/// The window a call goes to: the `pid` and `window_id` it names, else the
+/// window its `element_token` was read from (`token_window`, when the token
+/// is current and of the named process), else just its `pid`.
+fn target_of(args: &Value, token_window: Option<WindowRef>) -> Option<Target> {
+    let pid = args.get("pid").and_then(Value::as_i64);
+    match (
+        pid,
+        args.get("window_id").and_then(Value::as_u64),
+        token_window,
+    ) {
+        (Some(pid), Some(window_id), _) => Some(Target {
+            pid,
+            window_id: Some(window_id),
+        }),
+        (pid, None, Some(token)) if pid.is_none_or(|pid| pid == token.pid) => Some(Target {
+            pid: token.pid,
+            window_id: Some(token.window_id),
+        }),
+        (pid, _, _) => pid.map(|pid| Target {
+            pid,
+            window_id: None,
+        }),
+    }
+}
+
+tokio::task_local! {
+    /// The windows a lookup searches, set around each of its reads ([`search`]).
+    static SEARCH: Search;
+}
+
+/// A lookup's read of one of the windows it searches.
+struct Search {
+    windows: Vec<WindowRef>,
+    /// The gate found this read is not of the agent's window.
+    passing: AtomicBool,
+}
+
+/// Run `read`, a lookup's read of one of `windows`, the windows it searches
+/// for an element (an app's, frontmost first). Of several, only one counts as
+/// a window the agent works in: the one its session last worked in if the
+/// search covers it, else the first. The lookup only looks through the
+/// others: reading one does not make it the session's window, and
+/// [`read_in_passing`] tells the platform not to enlarge it for the agent.
+/// So a person's other windows of an app the agent searches stay as they
+/// are, and using them pauses no one.
+pub async fn search<F: Future>(windows: Vec<WindowRef>, read: F) -> F::Output {
+    if windows.len() < 2 {
+        return read.await;
+    }
+    let search = Search {
+        windows,
+        passing: AtomicBool::new(false),
+    };
+    SEARCH.scope(search, read).await
+}
+
+/// Whether the read being dispatched only looks through its window: one of
+/// several a lookup searches, not the agent's (see [`search`]).
+pub fn read_in_passing() -> bool {
+    SEARCH
+        .try_with(|search| search.passing.load(Ordering::Relaxed))
+        .unwrap_or(false)
 }
 
 /// The MCP connection a stamped call came through.
@@ -384,6 +449,16 @@ impl Control {
         }
     }
 
+    /// Of the windows a lookup searches, the one that counts as the agent's:
+    /// where `session` last worked, if the search covers it, else the first.
+    fn searched_for(&self, session: Option<&str>, windows: &[WindowRef]) -> WindowRef {
+        session
+            .and_then(|session| self.last_window.get(session))
+            .map(|seen| seen.window)
+            .filter(|window| windows.contains(window))
+            .unwrap_or(windows[0])
+    }
+
     fn sessions_at(&self, window: WindowRef) -> BTreeSet<String> {
         self.last_window
             .iter()
@@ -445,12 +520,20 @@ impl ControlState {
     /// The gate for one agent call. Waits while the person is being asked
     /// whether they are taking over the call's window, then admits the call or
     /// stops it. An admitted call that names a window records it as where its
-    /// session works.
-    pub async fn admit(&self, tool: &str, session: Option<&str>, args: &Value) -> Result<(), Stop> {
+    /// session works, unless it is a lookup's read in passing ([`search`]).
+    /// `token_window` is the window the call's `element_token` was read from,
+    /// for a call that names no window itself.
+    pub async fn admit(
+        &self,
+        tool: &str,
+        session: Option<&str>,
+        args: &Value,
+        token_window: Option<WindowRef>,
+    ) -> Result<(), Stop> {
         if ALWAYS_ALLOWED.contains(&tool) {
             return Ok(());
         }
-        let target = target_of(args);
+        let target = target_of(args, token_window);
         let mut changes = self.changes.subscribe();
         loop {
             let (until, settled) = {
@@ -458,19 +541,23 @@ impl ControlState {
                 let settled = control.settle(Instant::now());
                 let until = match control.stopping(session, target) {
                     None => {
-                        if let (
-                            Some(session),
-                            Some(Target {
-                                pid,
-                                window_id: Some(window_id),
-                            }),
-                        ) = (session, target)
+                        if let Some(Target {
+                            pid,
+                            window_id: Some(window_id),
+                        }) = target
                         {
-                            control.note(
-                                session,
-                                WindowRef { pid, window_id },
-                                transport_key(args),
-                            );
+                            let window = WindowRef { pid, window_id };
+                            let agents = SEARCH
+                                .try_with(|search| {
+                                    let agents =
+                                        control.searched_for(session, &search.windows) == window;
+                                    search.passing.store(!agents, Ordering::Relaxed);
+                                    agents
+                                })
+                                .unwrap_or(true);
+                            if let (true, Some(session)) = (agents, session) {
+                                control.note(session, window, transport_key(args));
+                            }
                         }
                         None
                     }
@@ -810,9 +897,11 @@ impl ControlState {
     pub fn person_input(&self, window: WindowRef) -> bool {
         {
             let control = self.lock();
-            if control.held.iter().any(|held| {
-                held.window == window && !matches!(held.holder, Holder::Asking { .. })
-            }) {
+            if control
+                .held
+                .iter()
+                .any(|held| held.window == window && !matches!(held.holder, Holder::Asking { .. }))
+            {
                 return false;
             }
         }
@@ -882,7 +971,7 @@ impl Tool for HandOffTool {
                     },
                     "pid": { "type": "integer", "description": "Owner of the window to hand over." },
                     "window_id": { "type": "integer", "description": "The window to hand over." },
-                    "session": { "type": "string", "description": "Your session label." }
+                    "session": crate::tool_schema::session_schema()
                 }
             }),
             read_only: false,
@@ -971,7 +1060,7 @@ impl Tool for ClaimControlTool {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "session": { "type": "string", "description": "Your session label." }
+                    "session": crate::tool_schema::session_schema()
                 }
             }),
             read_only: false,
@@ -1020,7 +1109,7 @@ mod tests {
     }
 
     async fn act(state: &ControlState, session: &str, window: WindowRef) -> Result<(), Stop> {
-        state.admit("click", Some(session), &at(window)).await
+        state.admit("click", Some(session), &at(window), None).await
     }
 
     #[tokio::test]
@@ -1036,13 +1125,13 @@ mod tests {
         // Another session cannot reach the window either, by id or by pid alone...
         assert!(act(&state, "newcomer", W).await.is_err());
         assert!(state
-            .admit("press_key", Some("newcomer"), &json!({"pid": 41}))
+            .admit("press_key", Some("newcomer"), &json!({"pid": 41}), None)
             .await
             .is_err());
         // ...but keeps working on its own window, and the agent may still look itself up.
         act(&state, "elsewhere", OTHER).await.unwrap();
         state
-            .admit("get_session", Some("agent"), &json!({}))
+            .admit("get_session", Some("agent"), &json!({}), None)
             .await
             .unwrap();
     }
@@ -1171,7 +1260,10 @@ mod tests {
         assert!(!state.person_input(W), "they hold it: nothing to ask");
         assert_eq!(state.views()[0].state, "person");
         state.release(W);
-        assert!(!state.person_input(W), "handed back, the agent claims it first");
+        assert!(
+            !state.person_input(W),
+            "handed back, the agent claims it first"
+        );
         assert_eq!(state.views()[0].state, "released");
         // A window nobody holds gets the question.
         assert!(state.person_input(OTHER));
@@ -1209,6 +1301,108 @@ mod tests {
         assert!(state.windows_in_use(minute, |_| true).is_empty());
     }
 
+    /// A lookup's read of `window`, one of `searched`, by `session`: whether
+    /// it only looked through the window.
+    async fn searched(
+        state: &ControlState,
+        session: &str,
+        window: WindowRef,
+        searched: &[WindowRef],
+    ) -> bool {
+        search(searched.to_vec(), async {
+            state
+                .admit("get_window_state", Some(session), &at(window), None)
+                .await
+                .unwrap();
+            read_in_passing()
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_search_through_an_app_s_windows_makes_only_one_of_them_the_agent_s() {
+        let state = ControlState::new();
+        let minute = Duration::from_secs(60);
+        let never = |_: &WindowRef| false;
+        let app = [W, OTHER];
+        // The first search: the app's frontmost window is the agent's; the
+        // other is only looked through.
+        assert!(!searched(&state, "agent", W, &app).await);
+        assert!(searched(&state, "agent", OTHER, &app).await);
+        assert_eq!(state.windows_in_use(minute, never), vec![W]);
+        // It acts on what it found in the other window, by token alone...
+        state
+            .admit(
+                "click",
+                Some("agent"),
+                &json!({"element_token": "s2:5"}),
+                Some(OTHER),
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.windows_in_use(minute, never), vec![OTHER]);
+        // ...so its next search keeps it there instead of going back to the front.
+        assert!(searched(&state, "agent", W, &app).await);
+        assert!(!searched(&state, "agent", OTHER, &app).await);
+        assert_eq!(state.windows_in_use(minute, never), vec![OTHER]);
+        // A search of one window, or a read outside a search, is the agent's.
+        assert!(!searched(&state, "agent", W, &[W]).await);
+        assert_eq!(state.windows_in_use(minute, never), vec![W]);
+        assert!(!read_in_passing());
+    }
+
+    #[tokio::test]
+    async fn a_call_that_names_its_element_by_token_alone_is_held_at_the_token_s_window() {
+        let state = ControlState::new();
+        act(&state, "agent", W).await.unwrap();
+        act(&state, "agent", OTHER).await.unwrap();
+        state.take(W);
+        // Its last call was elsewhere, but a token read from the held window
+        // still goes there.
+        let stop = state
+            .admit(
+                "click",
+                Some("agent"),
+                &json!({"element_token": "s1:2"}),
+                Some(W),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stop.reason, StopReason::ManualTakeover);
+        // A token from its own window goes through, with or without the pid,
+        // and a pid the token does not belong to keeps the call to that pid.
+        state
+            .admit(
+                "click",
+                Some("agent"),
+                &json!({"element_token": "s2:2"}),
+                Some(OTHER),
+            )
+            .await
+            .unwrap();
+        state
+            .admit(
+                "click",
+                Some("agent"),
+                &json!({"pid": 41, "element_token": "s2:2"}),
+                Some(OTHER),
+            )
+            .await
+            .unwrap();
+        assert!(state
+            .admit(
+                "click",
+                Some("agent"),
+                &json!({"pid": 41, "element_token": "s9:2"}),
+                Some(WindowRef {
+                    pid: 99,
+                    window_id: 3
+                })
+            )
+            .await
+            .is_err());
+    }
+
     fn through(window: WindowRef, transport: &str) -> Value {
         json!({ "pid": window.pid, "window_id": window.window_id, "_transport_session_id": transport })
     }
@@ -1217,21 +1411,33 @@ mod tests {
     async fn a_tagged_agent_s_window_is_known_by_its_tag_until_its_turn_ends() {
         let state = ControlState::new();
         state.tag_transport("conn-a", "task-1");
-        state.admit("click", Some("a"), &through(W, "conn-a")).await.unwrap();
-        state.admit("click", Some("b"), &through(OTHER, "conn-b")).await.unwrap();
+        state
+            .admit("click", Some("a"), &through(W, "conn-a"), None)
+            .await
+            .unwrap();
+        state
+            .admit("click", Some("b"), &through(OTHER, "conn-b"), None)
+            .await
+            .unwrap();
         let windows = state.agent_windows();
         let seen: Vec<(u64, Option<&str>)> = windows
             .iter()
             .map(|w| (w.window_id, w.tag.as_deref()))
             .collect();
         // Latest first; an untagged connection has no tag.
-        assert_eq!(seen, vec![(OTHER.window_id, None), (W.window_id, Some("task-1"))]);
+        assert_eq!(
+            seen,
+            vec![(OTHER.window_id, None), (W.window_id, Some("task-1"))]
+        );
         // The person pressed in W; then the agent's turn ends: the question goes
         // with it, and W is no longer an agent's window.
         state.touch(W);
         assert_eq!(state.agent_done("task-1"), vec!["conn-a".to_owned()]);
         assert!(!state.asking_on(W));
-        assert_eq!(state.windows_in_use(Duration::from_secs(60), |_| false), vec![OTHER]);
+        assert_eq!(
+            state.windows_in_use(Duration::from_secs(60), |_| false),
+            vec![OTHER]
+        );
         // A tag no connection has ends nothing.
         assert!(state.agent_done("task-2").is_empty());
         assert_eq!(state.agent_windows().len(), 1);
@@ -1241,8 +1447,14 @@ mod tests {
     async fn ending_a_turn_keeps_the_question_on_a_window_another_agent_works_in() {
         let state = ControlState::new();
         state.tag_transport("conn-a", "task-1");
-        state.admit("click", Some("a"), &through(W, "conn-a")).await.unwrap();
-        state.admit("click", Some("b"), &through(W, "conn-b")).await.unwrap();
+        state
+            .admit("click", Some("a"), &through(W, "conn-a"), None)
+            .await
+            .unwrap();
+        state
+            .admit("click", Some("b"), &through(W, "conn-b"), None)
+            .await
+            .unwrap();
         state.touch(W);
         state.agent_done("task-1");
         assert!(state.asking_on(W));
@@ -1255,8 +1467,14 @@ mod tests {
         state.tag_transport("conn-a", "task-1");
         state.tag_transport("conn-b", "   ");
         state.forget_transport("conn-a");
-        state.admit("click", Some("a"), &through(W, "conn-a")).await.unwrap();
-        state.admit("click", Some("b"), &through(OTHER, "conn-b")).await.unwrap();
+        state
+            .admit("click", Some("a"), &through(W, "conn-a"), None)
+            .await
+            .unwrap();
+        state
+            .admit("click", Some("b"), &through(OTHER, "conn-b"), None)
+            .await
+            .unwrap();
         assert!(state.agent_windows().iter().all(|w| w.tag.is_none()));
         assert!(state.agent_done("task-1").is_empty());
     }

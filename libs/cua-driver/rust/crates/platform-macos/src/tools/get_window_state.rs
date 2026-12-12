@@ -289,9 +289,13 @@ impl Tool for GetWindowStateTool {
 
         // A session whose MCP proxy asked for it (CUA_DRIVER_KEEP_VISIBLE=fill) gets the
         // window enlarged to its display's usable area before its first read, so the
-        // person's windows never cover all of it and the app keeps drawing.
+        // person's windows never cover all of it and the app keeps drawing. Not a window
+        // a lookup only looks through on its way (another of the app's windows it
+        // searches): that one is likely the person's.
         if let Some(transport) = args.opt_str("_transport_session_id") {
-            if crate::keep_visible::is_enabled(&transport) {
+            if crate::keep_visible::is_enabled(&transport)
+                && !cua_driver_core::human_control::read_in_passing()
+            {
                 let _ = tokio::task::spawn_blocking(move || {
                     crate::keep_visible::before_read(&transport, pid, window_id)
                 })

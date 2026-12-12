@@ -741,6 +741,20 @@ impl<'a> Locator<'a> {
         })
     }
 
+    /// [`Self::read`] of one of `searched`, the windows a lookup searches
+    /// (see [`crate::human_control::search`]): of several, the reads of all
+    /// but the agent's window only look through them.
+    pub async fn read_searched(&self, window: &Window, searched: &[Window]) -> Result<Read, Miss> {
+        let windows = searched
+            .iter()
+            .map(|window| crate::human_control::WindowRef {
+                pid: window.pid,
+                window_id: window.window_id,
+            })
+            .collect();
+        crate::human_control::search(windows, self.read(window)).await
+    }
+
     /// Find exactly one element, waiting up to `timeout` for it to appear.
     pub async fn find(
         &self,
@@ -777,7 +791,7 @@ impl<'a> Locator<'a> {
         let windows = self.search_windows(spec).await?;
         let mut best_miss: Option<(usize, Miss)> = None;
         for window in &windows {
-            let read = self.read(window).await?;
+            let read = self.read_searched(window, &windows).await?;
             match pick(&read, element) {
                 Ok(found) => return Ok(found),
                 Err(miss) if miss.code == "ambiguous" || miss.code == "not_addressable" => {
@@ -825,7 +839,7 @@ impl<'a> Locator<'a> {
         };
         let mut best_miss: Option<(usize, Miss)> = None;
         for window in &windows {
-            let read = match self.read(window).await {
+            let read = match self.read_searched(window, &windows).await {
                 Ok(read) => read,
                 // A window that closed between the lookup and the read has
                 // no elements left.

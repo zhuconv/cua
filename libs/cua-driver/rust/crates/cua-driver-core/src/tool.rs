@@ -2269,12 +2269,20 @@ impl ToolRegistry {
         // it (see `human_control`). Every agent call, nested steps included,
         // passes this gate; it waits while the person is being asked and stops
         // the call once they hold the window. Their own relayed input does not.
+        // A call that names its element by token alone goes to the token's window.
         if evidence.input_origin != Some(crate::agent_cursor::InputOrigin::Human) {
+            let token_window = self.window_for_token(&args).map(|(pid, window_id)| {
+                crate::human_control::WindowRef {
+                    pid: i64::from(pid),
+                    window_id,
+                }
+            });
             if let Err(stop) = crate::human_control::CONTROL
                 .admit(
                     resolved_name,
                     crate::human_control::session_key(&args),
                     &args,
+                    token_window,
                 )
                 .await
             {

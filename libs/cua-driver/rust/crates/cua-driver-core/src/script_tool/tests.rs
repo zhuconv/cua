@@ -17,12 +17,17 @@ use crate::{
 
 type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 type Pacings = Arc<Mutex<Vec<(String, crate::step_pacing::StepPacing)>>>;
+/// Each window read, and whether the read only looked through it.
+type Passing = Arc<Mutex<Vec<(u64, bool)>>>;
 
-/// Fake app: pid 42, window 7, a "Name" field and a "Save" button.
+/// Fake app: pid 42, window 7, a "Name" field and a "Save" button. With two
+/// windows, an "Archive" window (8) with a "Restore" button lies under it.
 struct Fake {
     def: ToolDef,
     calls: Calls,
     pacings: Pacings,
+    windows: usize,
+    passing: Passing,
 }
 
 #[async_trait]
@@ -42,22 +47,43 @@ impl Tool for Fake {
             .unwrap()
             .push((name.clone(), args.clone()));
         match name.as_str() {
+            "list_windows" if self.windows == 2 => ToolResult::text("windows").with_structured(json!({"windows": [
+                {"pid": 42, "window_id": 8, "app_name": "Notes", "title": "Archive",
+                 "z_index": 1, "is_on_screen": true,
+                 "bounds": {"x": 40.0, "y": 40.0, "width": 600.0, "height": 400.0}},
+                {"pid": 42, "window_id": 7, "app_name": "Notes", "title": "Draft",
+                 "z_index": 2, "is_on_screen": true,
+                 "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0}}
+            ]})),
             "list_windows" => ToolResult::text("windows").with_structured(json!({"windows": [{
                 "pid": 42, "window_id": 7, "app_name": "Notes", "title": "Draft",
                 "z_index": 1, "is_on_screen": true,
                 "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0}
             }]})),
+            "get_window_state" if args["window_id"] == 8 => {
+                self.passing.lock().unwrap().push((8, crate::human_control::read_in_passing()));
+                ToolResult::text("- [0] AXWindow \"Archive\"").with_structured(json!({
+                    "pid": 42, "window_id": 8, "snapshot_id": "s0000000a",
+                    "tree_markdown": "- [0] AXWindow \"Archive\"\n  - [1] AXButton \"Restore\"\n",
+                    "elements": [
+                        {"element_index": 1, "element_token": "s0000000a:1", "role": "AXButton", "label": "Restore", "depth": 1}
+                    ]
+                }))
+            }
             "list_apps" => ToolResult::text("apps").with_structured(json!({"apps": [
                 {"pid": 42, "name": "Notes", "bundle_id": "com.example.notes", "running": true, "active": true}
             ]})),
-            "get_window_state" => ToolResult::text("- [0] AXWindow \"Draft\"").with_structured(json!({
+            "get_window_state" => {
+                self.passing.lock().unwrap().push((7, crate::human_control::read_in_passing()));
+                ToolResult::text("- [0] AXWindow \"Draft\"").with_structured(json!({
                 "pid": 42, "window_id": 7, "snapshot_id": "s00000009",
                 "tree_markdown": "- [0] AXWindow \"Draft\"\n  - [1] AXTextField \"Name\"\n  - [2] AXButton \"Save\"\n  - AXStaticText \"Saved\"\n",
                 "elements": [
                     {"element_index": 1, "element_token": "s00000009:1", "role": "AXTextField", "label": "Name", "value": "Ada", "depth": 1},
                     {"element_index": 2, "element_token": "s00000009:2", "role": "AXButton", "label": "Save", "depth": 1}
                 ]
-            })),
+            }))
+            }
             "launch_app" => ToolResult::text("launched").with_structured(json!({"pid": 42})),
             _ if args["refuse"] == true => ToolResult::error(format!("{name} refused: stale token"))
                 .with_structured(json!({"code": "stale_element_token"})),
@@ -71,12 +97,18 @@ struct Harness {
     registry: Arc<ToolRegistry>,
     calls: Calls,
     pacings: Pacings,
+    passing: Passing,
 }
 
 impl Harness {
     fn new() -> Self {
+        Self::with_windows(1)
+    }
+
+    fn with_windows(windows: usize) -> Self {
         let calls: Calls = Arc::default();
         let pacings: Pacings = Arc::default();
+        let passing: Passing = Arc::default();
         let mut registry = ToolRegistry::new();
         for name in crate::batch_tools::BATCHABLE_TOOLS
             .iter()
@@ -96,6 +128,8 @@ impl Harness {
                 },
                 calls: calls.clone(),
                 pacings: pacings.clone(),
+                windows,
+                passing: passing.clone(),
             }));
         }
         registry.register_session_tools();
@@ -106,6 +140,7 @@ impl Harness {
             registry,
             calls,
             pacings,
+            passing,
         }
     }
 
@@ -126,6 +161,39 @@ impl Harness {
             .map(|(_, args)| args.clone())
             .collect()
     }
+}
+
+/// An agent that searches an app's windows works in one of them: the person's
+/// other windows of the app are only looked through, so they are neither
+/// enlarged for the agent nor taken for its window.
+#[tokio::test]
+async fn a_search_through_an_app_s_windows_counts_only_the_agent_s_window_as_its_own() {
+    let harness = Harness::with_windows(2);
+    let result = harness
+        .run_with(json!({"session": "notes-search", "script": "
+            const app = await cua.getApp('Notes');
+            const first = await app.query({role: 'AXButton'});
+            await app.click({role: 'AXButton', name: 'Restore'});
+            const again = await app.query({role: 'AXButton'});
+            return [first.map((f) => f.window.window_id), again.map((f) => f.window.window_id)];
+        "}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.calls("click")[0]["window_id"], 8);
+    assert_eq!(
+        *harness.passing.lock().unwrap(),
+        vec![
+            // The first search: the app's frontmost window is the agent's.
+            (7, false),
+            (8, true),
+            // The click's lookup, still from there; it finds Restore underneath.
+            (7, false),
+            (8, true),
+            // The next search: the agent works where it clicked now.
+            (7, true),
+            (8, false),
+        ]
+    );
 }
 
 fn text(result: &ToolResult) -> String {
