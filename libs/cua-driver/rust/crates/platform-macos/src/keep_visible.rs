@@ -20,6 +20,11 @@
 //! disconnects ([`forget`]), unless the person moved or resized it in the
 //! meantime. A session idling out gives nothing back: the person may be holding
 //! the window after a takeover, and resizing it would void what they act on.
+//!
+//! A window can't be moved while its app keeps it hidden (an app may keep a
+//! window it closed, as Anarlog does; the agent may have closed it). Its give-back
+//! then waits: the window goes back once it shows again ([`retry_later`]), or to
+//! the next session that reads it, whose turn's end puts it back.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
@@ -28,6 +33,13 @@ use crate::windows::{self, WindowBounds};
 
 /// Points of slack when comparing frames; WindowServer rounds them.
 const SLACK: f64 = 2.0;
+
+/// What [`restore`] says when the window couldn't be moved.
+const RESTORE_FAILED: &str = "restore failed";
+/// How often a window whose give-back failed is looked at again.
+const RETRY_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long it may stay hidden before its give-back is dropped.
+const RETRY_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// The value of `session_begin`'s `keep_visible` argument that turns this on.
 pub const FILL: &str = "fill";
@@ -40,6 +52,16 @@ struct State {
     seen: HashMap<String, HashSet<u32>>,
     /// Windows enlarged for a session, by window id.
     lent: HashMap<u32, Lent>,
+    /// Windows still enlarged because their give-back failed, by window id.
+    pending: HashMap<u32, Pending>,
+    /// The thread that tries the pending windows again is running.
+    retrying: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Pending {
+    lent: Lent,
+    since: std::time::Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -125,7 +147,7 @@ fn restore_later(lent: Vec<(u32, Lent)>) {
     }
     std::thread::spawn(move || {
         for (window_id, lent) in lent {
-            let outcome = restore(window_id, &lent);
+            let outcome = give_back_now(window_id, lent);
             tracing::info!(window_id, outcome, "keep_visible: proxy gone, window given back");
         }
     });
@@ -147,7 +169,7 @@ pub fn give_back(pid: i32, window_id: u32) -> Option<&'static str> {
         }
         lent
     };
-    Some(restore(window_id, &lent))
+    Some(give_back_now(window_id, lent))
 }
 
 /// Give back now every window enlarged for a session `ended` picks: the
@@ -163,7 +185,7 @@ pub fn give_back_where(ended: impl Fn(&str) -> bool) -> Vec<(i32, u32, &'static 
         take_lent(state, |lent| ended(&lent.transport))
     };
     lent.into_iter()
-        .map(|(window_id, lent)| (lent.pid, window_id, restore(window_id, &lent)))
+        .map(|(window_id, lent)| (lent.pid, window_id, give_back_now(window_id, lent)))
         .collect()
 }
 
@@ -197,6 +219,94 @@ pub fn let_go_if_moved(pid: i32, window_id: u32) -> Option<&'static str> {
     Some(outcome)
 }
 
+/// Put one window back now; if it can't be moved (its app keeps it hidden),
+/// later, once it shows again.
+fn give_back_now(window_id: u32, lent: Lent) -> &'static str {
+    settle(window_id, lent.clone(), restore(window_id, &lent))
+}
+
+fn settle(window_id: u32, lent: Lent, outcome: &'static str) -> &'static str {
+    if outcome != RESTORE_FAILED {
+        return outcome;
+    }
+    retry_later(window_id, lent);
+    "restore failed: it goes back once the window shows again"
+}
+
+/// Keep a window whose give-back failed, and look at it again every
+/// [`RETRY_EVERY`] until it shows, closes or has waited [`RETRY_FOR`].
+fn retry_later(window_id: u32, lent: Lent) {
+    let start = {
+        let mut guard = state();
+        let state = guard.get_or_insert_with(State::default);
+        let since = std::time::Instant::now();
+        state.pending.insert(window_id, Pending { lent, since });
+        !std::mem::replace(&mut state.retrying, true)
+    };
+    if start {
+        std::thread::spawn(retry_pending);
+    }
+}
+
+fn retry_pending() {
+    loop {
+        std::thread::sleep(RETRY_EVERY);
+        let due: Vec<(u32, Pending)> = {
+            let mut guard = state();
+            let Some(state) = guard.as_mut() else {
+                return;
+            };
+            if state.pending.is_empty() {
+                state.retrying = false;
+                return;
+            }
+            // A give-back that just failed waits a round first.
+            let ripe: Vec<u32> = state
+                .pending
+                .iter()
+                .filter(|(_, pending)| pending.since.elapsed() >= RETRY_EVERY)
+                .map(|(window_id, _)| *window_id)
+                .collect();
+            ripe.into_iter()
+                .filter_map(|window_id| state.pending.remove(&window_id).map(|p| (window_id, p)))
+                .collect()
+        };
+        for (window_id, pending) in due {
+            let on_screen = windows::window_info_by_id(window_id).map(|info| info.is_on_screen);
+            let waited = pending.since.elapsed();
+            match retry_outcome(on_screen, waited, || restore(window_id, &pending.lent)) {
+                Some(outcome) => {
+                    tracing::info!(window_id, outcome, "keep_visible: window given back late");
+                }
+                None => {
+                    if let Some(state) = state().as_mut() {
+                        state.pending.entry(window_id).or_insert(pending);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What became of a window whose give-back failed, looked at again: `None` to
+/// wait on. `on_screen` is `None` once it closed; a hidden window isn't tried.
+fn retry_outcome(
+    on_screen: Option<bool>,
+    waited: std::time::Duration,
+    restore: impl FnOnce() -> &'static str,
+) -> Option<&'static str> {
+    let waited_long = waited >= RETRY_FOR;
+    match on_screen {
+        None => Some("closed"),
+        Some(false) if waited_long => Some("given up: hidden too long"),
+        Some(false) => None,
+        Some(true) => match restore() {
+            RESTORE_FAILED if !waited_long => None,
+            outcome => Some(outcome),
+        },
+    }
+}
+
 /// Put one window back where it was, unless the person moved or resized it since.
 fn restore(window_id: u32, lent: &Lent) -> &'static str {
     let Some(now) = windows::window_bounds_by_id(window_id) else {
@@ -208,7 +318,7 @@ fn restore(window_id: u32, lent: &Lent) -> &'static str {
     match crate::tools::set_window_frame::move_window(lent.pid, window_id, &lent.original) {
         Ok(Some(back)) if same_frame(&back, &lent.original) => "restored",
         Ok(_) => "partly restored",
-        Err(_) => "restore failed",
+        Err(_) => RESTORE_FAILED,
     }
 }
 
@@ -232,6 +342,18 @@ pub(crate) fn before_read(transport: &str, pid: i32, window_id: u32) {
             .insert(window_id);
         if !first || state.lent.contains_key(&window_id) {
             return;
+        }
+        // Still enlarged from a session whose give-back failed: this session holds
+        // it now, and the end of its turn puts it back where it first was.
+        if let Some(pending) = state.pending.remove(&window_id) {
+            if pending.lent.pid == pid {
+                let lent = Lent {
+                    transport: transport.to_owned(),
+                    ..pending.lent
+                };
+                state.lent.insert(window_id, lent);
+                return;
+            }
         }
     }
     // The person is using this app now: its window is seen anyway, and resizing
@@ -460,6 +582,70 @@ mod tests {
     fn nothing_to_give_back_for_a_window_no_session_holds() {
         assert_eq!(give_back(1, 987_654), None);
         assert_eq!(let_go_if_moved(1, 987_654), None);
+    }
+
+    fn lent_by(transport: &str) -> Lent {
+        Lent {
+            transport: transport.into(),
+            pid: 7,
+            original: rect(265.0, 181.0, 910.0, 601.0),
+            given: rect(0.0, 29.0, 1440.0, 903.0),
+        }
+    }
+
+    #[test]
+    fn a_give_back_that_fails_is_kept_for_later_and_others_are_final() {
+        let said = settle(987_002, lent_by("keep-visible-test-failed"), RESTORE_FAILED);
+        assert!(said.starts_with("restore failed"), "{said}");
+        assert!(state()
+            .as_ref()
+            .is_some_and(|state| state.pending.contains_key(&987_002)));
+        assert_eq!(settle(987_003, lent_by("keep-visible-test-final"), "restored"), "restored");
+        assert!(state()
+            .as_ref()
+            .is_some_and(|state| !state.pending.contains_key(&987_003)));
+    }
+
+    #[test]
+    fn a_window_whose_give_back_failed_goes_back_once_it_shows_again() {
+        use std::time::Duration;
+        let never = || -> &'static str { panic!("a hidden or closed window isn't moved") };
+        assert_eq!(retry_outcome(None, Duration::ZERO, never), Some("closed"));
+        assert_eq!(retry_outcome(Some(false), Duration::from_secs(60), never), None);
+        assert_eq!(
+            retry_outcome(Some(false), RETRY_FOR, never),
+            Some("given up: hidden too long")
+        );
+        assert_eq!(retry_outcome(Some(true), Duration::from_secs(5), || "restored"), Some("restored"));
+        assert_eq!(
+            retry_outcome(Some(true), Duration::from_secs(5), || "left where the person put it"),
+            Some("left where the person put it")
+        );
+        assert_eq!(retry_outcome(Some(true), Duration::from_secs(5), || RESTORE_FAILED), None);
+        assert_eq!(retry_outcome(Some(true), RETRY_FOR, || RESTORE_FAILED), Some(RESTORE_FAILED));
+    }
+
+    #[test]
+    fn the_next_session_to_read_a_window_whose_give_back_failed_holds_it() {
+        enable("keep-visible-test-adopt");
+        {
+            let mut guard = state();
+            let state = guard.get_or_insert_with(State::default);
+            let since = std::time::Instant::now();
+            state.pending.insert(987_004, Pending { lent: lent_by("keep-visible-test-gone"), since });
+        }
+        before_read("keep-visible-test-adopt", 7, 987_004);
+        {
+            let guard = state();
+            let state = guard.as_ref().expect("state");
+            assert!(!state.pending.contains_key(&987_004));
+            let lent = state.lent.get(&987_004).expect("held by the session that read it");
+            assert_eq!(lent.transport, "keep-visible-test-adopt");
+            assert_eq!(lent.original, rect(265.0, 181.0, 910.0, 601.0));
+        }
+        // No such window here: its give-back finds it closed.
+        assert_eq!(give_back(7, 987_004), Some("closed"));
+        forget("keep-visible-test-adopt");
     }
 
     #[test]
