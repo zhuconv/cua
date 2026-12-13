@@ -126,7 +126,7 @@ const ROTATE_RAMP_OUT_SECS: f64 = 0.25;
 /// Centre of the upright `cua.default` arrow body, in points from the
 /// hotspot (x right, y down).
 pub const BODY_OFFSET_PT: (f64, f64) = (2.0 * AT_42_PT, 11.9 * AT_42_PT);
-/// Measured on the 42-point arrow; scaled to the size it is drawn at (Agent Watch fork: 33 points).
+/// Measured on the 42-point arrow; scaled to the size it is drawn at (Deskmate fork: 33 points).
 const AT_42_PT: f64 = crate::theme::DISPLAY_SIZE as f64 / 42.0;
 
 /// Direction from the arrow body to its tip (the hotspot) for the upright

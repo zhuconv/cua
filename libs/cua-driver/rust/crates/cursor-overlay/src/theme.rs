@@ -19,7 +19,7 @@ pub const DEFAULT_THEME_ID: &str = "cua.default";
 pub const DEFAULT_THEME_VERSION: &str = "2.0.0";
 pub const THEME_PROFILE: &str = "cua-driver-actions-v2";
 pub const CANVAS_SIZE: f32 = 128.0;
-/// Agent Watch fork (12-10): 33 points, down from 42, so the cursor covers less of a small window (30 read too small).
+/// Deskmate fork (12-10): 33 points, down from 42, so the cursor covers less of a small window (30 read too small).
 pub const DISPLAY_SIZE: f32 = 33.0;
 
 /// The blue the `cua.default` artwork is drawn in: the parts in it take each session's fill.
@@ -30,7 +30,7 @@ pub const DEFAULT_CURSOR_FILL: [u8; 4] = [59, 130, 246, 255];
 /// Orange: a second agent's cursor while the first one's is still on screen.
 pub const SECOND_CURSOR_FILL: [u8; 4] = [249, 115, 22, 255];
 
-/// Agent Watch fork (12-10): two colours only, where upstream hashed sessions into nine, so a person always
+/// Deskmate fork (12-10): two colours only, where upstream hashed sessions into nine, so a person always
 /// knows the colours: blue, and orange beside it.
 const SESSION_CURSOR_FILLS: &[[u8; 4]] = &[DEFAULT_CURSOR_FILL, SECOND_CURSOR_FILL];
 

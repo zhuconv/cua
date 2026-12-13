@@ -3896,7 +3896,7 @@ mod plain_cursor_tests {
         assert!(halo_probe(&mut cursor) > 0, "halo mid-drag");
         play(&mut cursor);
         // At the drop the halo is there, about as strong as at rest, not left behind. Not equal: the probe pixel
-        // is placed without the arrow's turn and float, so on the Agent Watch fork's smaller cursor the two
+        // is placed without the arrow's turn and float, so on the Deskmate fork's smaller cursor the two
         // readings differ by a few units either way (8 at rest and 5 here at 30 points, 5 and 8 at 33); the
         // 42-point one read 2 at both.
         let dropped = halo_probe(&mut cursor);
@@ -3933,7 +3933,7 @@ mod plain_cursor_tests {
 
     #[test]
     fn session_cursors_halo_in_blue_or_orange() {
-        // Agent Watch fork: two cursor colours, not one per session.
+        // Deskmate fork: two cursor colours, not one per session.
         let colours: std::collections::HashSet<_> = ["default", "agent-1", "agent-2", "agent-3"]
             .into_iter()
             .map(|id| crate::cursor_pose::halo_rgb(None, id))

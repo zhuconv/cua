@@ -262,7 +262,7 @@ impl<S: RenderEntry, P> RenderMap<S, P> {
         self.cursors.get_mut(key)
     }
 
-    /// Agent Watch fork: a session's cursor takes its colour the first time it is on screen, the one the
+    /// Deskmate fork: a session's cursor takes its colour the first time it is on screen, the one the
     /// sessions already shown hold least (blue, then orange). A cursor that never shows, as an implicit MCP
     /// session's, takes none: when colours were given at creation, such a cursor held orange and the next two
     /// agents both came out blue (12-10).

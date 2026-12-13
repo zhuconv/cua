@@ -65,7 +65,7 @@ pub const MAX_MESSAGE_CHARS: usize = 500;
 /// stops; the oldest is forgotten first.
 const MAX_TRACKED_SESSIONS: usize = 512;
 
-/// Longest tag kept for an MCP connection (Agent Watch's are short ids).
+/// Longest tag kept for an MCP connection (Deskmate's are short ids).
 const MAX_TAG_CHARS: usize = 128;
 
 /// Tools an agent may still call while the person holds its window: they
@@ -403,7 +403,7 @@ struct Control {
     held: Vec<Held>,
     /// Where each agent session last acted.
     last_window: HashMap<String, Seen>,
-    /// The tag each MCP connection's proxy was started with: Agent Watch
+    /// The tag each MCP connection's proxy was started with: Deskmate
     /// tags each task's agent, to learn where it works and end its turn there.
     tags: HashMap<String, String>,
     clock: u64,
@@ -781,7 +781,7 @@ impl ControlState {
     }
 
     /// Whoever started the proxy of MCP connection `transport` tagged it
-    /// (Agent Watch tags each task's agent): [`Self::agent_windows`] names the
+    /// (Deskmate tags each task's agent): [`Self::agent_windows`] names the
     /// tag, and [`Self::agent_done`] ends that agent's turn by it.
     pub fn tag_transport(&self, transport: &str, tag: &str) {
         let tag: String = tag.trim().chars().take(MAX_TAG_CHARS).collect();

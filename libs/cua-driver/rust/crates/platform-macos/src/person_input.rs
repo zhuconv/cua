@@ -287,9 +287,9 @@ pub struct Hit {
 /// Measured 2026-12-11 on macOS 26: an empty toolbar answers as the toolbar
 /// itself (Calculator, Zen); an empty title bar as the window itself (Finder)
 /// or as a container covering the whole window (Calculator, SwiftUI), the
-/// title as static text. WebKit apps (Anarlog, Agent Watch) answer the window
-/// itself everywhere, content included: only the title bar's depth tells their
-/// title bar from their content.
+/// title as static text. WebKit apps (Anarlog) and Deskmate (named Agent Watch
+/// then) answer the window itself everywhere, content included: only the title
+/// bar's depth tells their title bar from their content.
 pub fn spot_of(hit: &Hit) -> Spot {
     let role = hit.role.as_deref().unwrap_or("");
     let window_button = hit

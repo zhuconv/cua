@@ -668,7 +668,7 @@ fn proxy_knows_tool(cached_tools_list: &serde_json::Value, name: &str) -> bool {
         })
 }
 
-/// `session_begin`'s arguments, from whoever started this proxy (Agent Watch
+/// `session_begin`'s arguments, from whoever started this proxy (Deskmate
 /// sets both for its tasks):
 ///
 /// * `keep_visible: "fill"` for CUA_DRIVER_KEEP_VISIBLE=fill. The daemon then
@@ -1233,8 +1233,8 @@ mod tests {
         assert_eq!(begin_args(None, None), None);
         assert_eq!(begin_args(Some("off"), Some("  ")), None);
         assert_eq!(
-            begin_args(Some(" FILL "), Some(" agentwatch-t3 ")),
-            Some(serde_json::json!({ "keep_visible": "fill", "tag": "agentwatch-t3" }))
+            begin_args(Some(" FILL "), Some(" deskmate-t3 ")),
+            Some(serde_json::json!({ "keep_visible": "fill", "tag": "deskmate-t3" }))
         );
         assert_eq!(begin_args(None, Some("t")), Some(serde_json::json!({ "tag": "t" })));
     }

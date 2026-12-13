@@ -161,7 +161,7 @@ pub(crate) async fn handle(
             None => DaemonResponse::err("name the window with pid and window_id", DATA),
         },
         // Where each agent works now, with the tag its proxy's starter gave it
-        // (Agent Watch tags each task's agent, whatever tools it calls).
+        // (Deskmate tags each task's agent, whatever tools it calls).
         "agent_windows" => DaemonResponse::ok(json!({ "windows": CONTROL.agent_windows() })),
         "agent_done" => match args
             .get("tag")
