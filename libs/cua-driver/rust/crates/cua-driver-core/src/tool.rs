@@ -878,6 +878,9 @@ fn normalize_zoom_args(tool_name: &str, args: &mut Value) {
 
 pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -> Value {
     let mut schema = schema.clone();
+    if tool_name == "get_window_state" {
+        crate::tool_schema::refresh_window_timeout(&mut schema);
+    }
     let closed = schema["additionalProperties"] == false;
     let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
         return schema;
@@ -2356,7 +2359,7 @@ impl ToolRegistry {
         {
             return protected_refusal(
                 "foreign_process_termination_denied",
-                "standard mode may terminate only a process proven to have been launched by this Cua runtime",
+                "standard mode may terminate only a process proven to have been launched by this Cua runtime with this call's session label, or with none when this call has none",
             );
         }
         if runtime_proves_driver_owned {

@@ -1165,6 +1165,17 @@ async fn serve_claimed_socket(
     secure_local_socket(socket_path)?;
     let bound_socket = socket_identity(socket_path)?;
 
+    // Bind first so a competing launch cannot replay a live daemon's journal.
+    #[cfg(target_os = "macos")]
+    let _displays = {
+        use sha2::{Digest, Sha256};
+        let key = Sha256::digest(socket_path.as_bytes());
+        let path = crate::bundle::app_paths()
+            .state_dir
+            .join(format!("parked-windows-{key:x}.json"));
+        platform_macos::virtual_display::start_daemon(path)
+    };
+
     eprintln!("Cua Driver daemon listening on {socket_path}");
     // The person's own presses on an agent's window pause it (see takeover).
     #[cfg(target_os = "macos")]
@@ -1214,6 +1225,26 @@ async fn serve_claimed_socket(
         std::future::pending::<()>().await;
     };
     tokio::pin!(executable_replaced);
+    // A standalone daemon can restore its windows on an orderly signal.
+    // Embedded hosts retain control of their own signal handlers.
+    let termination = async {
+        #[cfg(target_os = "macos")]
+        if !cua_driver_core::embedded_mode() {
+            use tokio::signal::unix::{signal, SignalKind};
+            if let (Ok(mut term), Ok(mut interrupt)) = (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::interrupt()),
+            ) {
+                tokio::select! {
+                    _ = term.recv() => {},
+                    _ = interrupt.recv() => {},
+                }
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::pin!(termination);
 
     // Idle-session and recording maintenance is owned by the SDK runtime so
     // direct embedded applications and daemon-backed clients behave alike.
@@ -1643,6 +1674,7 @@ async fn serve_claimed_socket(
                 eprintln!("Cua Driver embedded host closed its lifetime pipe; shutting down.");
                 break;
             }
+            _ = &mut termination => break,
             _ = &mut executable_replaced => {
                 eprintln!(
                     "Cua Driver was updated on disk; shutting down so the next launch runs the new install."
