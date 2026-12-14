@@ -1,0 +1,37 @@
+# Deskmate Driver
+
+This skill is upstream's cua-driver skill, installed with Deskmate Driver: the
+build of the driver that the Deskmate app runs. Where the other files disagree
+with this one, follow this one.
+
+- **Names.** The CLI and MCP server are `deskmate-driver`, the app is
+  `/Applications/DeskmateDriver.app` (bundle id
+  `io.github.zhuconv.deskmate.driver`), and macOS shows it as "Deskmate
+  Driver". Where the other files or the driver's own messages say
+  `cua-driver`, `CuaDriver.app`, `com.trycua.driver` or "Cua Driver", they
+  mean this.
+- **Windows you read get bigger.** In a Deskmate task, the first time you read
+  a window the driver enlarges it to fill its display below the menu bar, so
+  its app keeps drawing behind the user's windows, and puts it back when your
+  turn ends. Don't resize it back, shrink it, or move it off-screen.
+- **The user can take a window over.** When they click, type or scroll in a
+  window you are operating, your next action on it waits up to 10 s while
+  Deskmate asks whether they are taking over. Once they have, every call on
+  that window is refused with `user_in_control`: don't retry it and don't reach
+  the window another way. Stop and tell the user you are waiting. When they
+  hand it back, a call is refused with reason `handed_back`: call
+  `claim_control` once, then read the window again before acting.
+- **Hand off what only the user should do.** For a password, 2FA code or
+  passkey you weren't given (`sign_in`), a CAPTCHA or other human check
+  (`human_check`), paying or sharing beyond the user's own accounts
+  (`irreversible`), or any other step only they should take (`other`), call
+  `hand_off` with that `reason` and a `message` that says exactly what to do.
+  Then wait as above. Never guess credentials or work around the step.
+- **No virtual displays.** `agent_display` cannot create a display in this
+  build: macOS treats one as a real screen and moves the user's Dock, menu bar
+  and windows onto it. Work on the window where it is; if it has to stay
+  uncovered, ask the user.
+- **Don't update or reinstall the driver.** The install and update text in
+  README.md and RUNTIME.md is about upstream's official releases. Deskmate
+  Driver is built from source, so never run `update --apply` or an installer
+  for it. If it looks broken or out of date, tell the user.

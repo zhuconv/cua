@@ -77,6 +77,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// The source-built product (Deskmate Driver in this fork) links the pack its
+/// installer generated instead of fetching or unpacking upstream's.
+mod deskmate;
+
 const SKILL_PACK_NAME: &str = "cua-driver";
 const STABLE_RELEASE_TAG_PREFIX: &str = "cua-driver-rs-v";
 const NIGHTLY_RELEASE_TAG_PREFIX: &str = "nightly-cua-driver-rs-v";
@@ -387,6 +391,9 @@ impl Agent {
 // ── Public dispatcher ─────────────────────────────────────────────────────
 
 pub fn run(subcommand: &str, flags: &[String]) {
+    if crate::bundle::is_local_installation() {
+        return deskmate::run(subcommand, flags);
+    }
     let result = match subcommand {
         "install" => install(flags, false),
         "update" => install(flags, true),
@@ -743,6 +750,9 @@ pub enum ClientSkills {
 /// folder (`~/.claude`, `~/.config/opencode`, ...) exists. A link or folder
 /// that is already there is never replaced, and nothing goes to stdout.
 pub fn install_for_client(client: &str) -> Result<ClientSkills> {
+    if crate::bundle::is_local_installation() {
+        return deskmate::install_for_client(client);
+    }
     let agents = client_agents(client);
     if agents.is_empty() {
         return Ok(ClientSkills::Unsupported);
@@ -807,6 +817,9 @@ fn stage_embedded(dest: &Path) -> Result<()> {
 /// config on stdout stays pasteable) about the skill pack, or `None` when the
 /// client has no skills directory.
 pub fn install_for_client_line(client: &str) -> Option<String> {
+    if crate::bundle::is_local_installation() {
+        return deskmate::client_skills_line(client, install_for_client(client));
+    }
     client_skills_line(client, install_for_client(client))
 }
 
@@ -884,17 +897,6 @@ fn skill_release_url(version: &str) -> String {
         NIGHTLY_RELEASE_TAG_PREFIX
     } else {
         STABLE_RELEASE_TAG_PREFIX
-    };
-    // A build of its own (a fork's `0.73.7-watch.1`, a `+local` build) has no
-    // release of that name: its skill pack is the one released with the
-    // version it was built from.
-    let base;
-    let version = match semver::Version::parse(version) {
-        Ok(parsed) if !is_nightly_version(version) && (!parsed.pre.is_empty() || !parsed.build.is_empty()) => {
-            base = format!("{}.{}.{}", parsed.major, parsed.minor, parsed.patch);
-            base.as_str()
-        }
-        _ => version,
     };
     format!(
         "https://github.com/trycua/cua/releases/download/{tag_prefix}{version}/\
@@ -1601,14 +1603,6 @@ mod tests {
              nightly-cua-driver-rs-v0.19.4-nightly.20260812.3097/\
              cua-driver-rs-v0.19.4-nightly.20260812.3097-skills.tar.gz"
         );
-    }
-
-    #[test]
-    fn a_build_of_its_own_uses_the_skill_pack_of_its_base_release() {
-        let base = "https://github.com/trycua/cua/releases/download/\
-                    cua-driver-rs-v0.73.7/cua-driver-rs-v0.73.7-skills.tar.gz";
-        assert_eq!(skill_release_url("0.73.7-watch.1"), base);
-        assert_eq!(skill_release_url("0.73.7+local"), base);
     }
 
     /// Build a gzipped tarball with the entries given as

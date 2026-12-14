@@ -21,7 +21,7 @@ fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "agent_display".into(),
         description: "List or remove the virtual displays this daemon created. `create` is off \
-             in this build unless the person running it set CUA_DRIVER_AGENT_DISPLAY=1: macOS \
+             in this build unless the person running it set DESKMATE_DRIVER_AGENT_DISPLAY=1: macOS \
              treats a virtual display as a real screen, so it moves the person's Dock, menu bar \
              and windows and breaks their shortcuts while it exists. Work on the window where it \
              is; if it has to stay uncovered, ask the person. When on, `create` adds a display of \
@@ -65,7 +65,7 @@ fn info_json(info: &DisplayInfo) -> Value {
 }
 
 /// The environment switch that lets `create` add a display.
-const ALLOW_ENV: &str = "CUA_DRIVER_AGENT_DISPLAY";
+const ALLOW_ENV: &str = "DESKMATE_DRIVER_AGENT_DISPLAY";
 
 /// Whether this daemon may create virtual displays: only when the person who
 /// started it asked for it, since a new display rearranges their own screen.
@@ -77,7 +77,7 @@ const CREATION_OFF: &str = "agent_display: creating a virtual display is off in 
      (macOS treats it as a real screen: the person's Dock, menu bar and windows move, and their \
      shortcuts stop working while it exists). Work on the window where it is; if it has to stay \
      uncovered for you to read it, ask the person instead. The person can turn creation on by \
-     starting the driver with CUA_DRIVER_AGENT_DISPLAY=1.";
+     starting the driver with DESKMATE_DRIVER_AGENT_DISPLAY=1.";
 
 fn edge(args: &Value, key: &str, default: u32) -> Result<u32, String> {
     match args.get(key) {

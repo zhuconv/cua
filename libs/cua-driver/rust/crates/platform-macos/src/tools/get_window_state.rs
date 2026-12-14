@@ -303,7 +303,7 @@ impl Tool for GetWindowStateTool {
             }
         }
 
-        // A session whose MCP proxy asked for it (CUA_DRIVER_KEEP_VISIBLE=fill) gets the
+        // A session whose MCP proxy asked for it (DESKMATE_DRIVER_KEEP_VISIBLE=fill) gets the
         // window enlarged to its display's usable area before its first read, so the
         // person's windows never cover all of it and the app keeps drawing. Not a window
         // a lookup only looks through on its way (another of the app's windows it

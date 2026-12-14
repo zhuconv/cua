@@ -521,6 +521,7 @@ impl Tool for LaunchAppTool {
 
 fn is_cua_driver_bundle_id(bundle_id: &str) -> bool {
     matches!(bundle_id, "com.trycua.driver" | "com.trycua.driver.local")
+        || bundle_id == cua_driver_core::local_identity::BUNDLE_ID
 }
 
 fn protected_host_launch_refusal() -> ToolResult {
@@ -912,6 +913,7 @@ mod tests {
     fn recognizes_release_and_local_protected_host_bundle_ids() {
         assert!(is_cua_driver_bundle_id("com.trycua.driver"));
         assert!(is_cua_driver_bundle_id("com.trycua.driver.local"));
+        assert!(is_cua_driver_bundle_id("io.github.zhuconv.deskmate.driver"));
         assert!(!is_cua_driver_bundle_id("com.trycua.harness.tauri"));
     }
 

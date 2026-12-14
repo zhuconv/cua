@@ -1924,7 +1924,7 @@ fn restart_managed_daemon_if_present(_executable: &std::path::Path) -> bool {
 #[cfg(target_os = "macos")]
 fn launch_agent_label() -> &'static str {
     if crate::bundle::is_local_installation() {
-        "com.trycua.cua-driver-local"
+        cua_driver_core::local_identity::LAUNCH_AGENT_LABEL
     } else {
         "com.trycua.cua-driver"
     }
@@ -2475,12 +2475,13 @@ pub fn build_manifest() -> serde_json::Value {
 /// is single-quoted so a Windows path's backslashes stay literal in YAML.
 fn hermes_mcp_config_snippet(binary: &str) -> String {
     let command = binary.replace('\'', "''");
+    let name = crate::connect::server_name();
     format!(
         "# Hermes: add this entry under the existing top-level mcp_servers key in\n\
          # ~/.hermes/config.yaml, keeping its indentation. If the file has no\n\
          # mcp_servers key yet, add a line `mcp_servers:` above it first. Then\n\
          # run /reload-mcp inside Hermes.\n\
-         \x20 cua-driver:\n\
+         \x20 {name}:\n\
          \x20   command: '{command}'\n\
          \x20   args: [mcp]\n"
     )
@@ -2504,13 +2505,14 @@ pub fn run_mcp_config(client: Option<&str>, no_skills: bool) {
         .ok()
         .and_then(|p| p.to_str().map(str::to_owned))
         .unwrap_or_else(|| "cua-driver".to_owned());
+    let name = crate::connect::server_name();
 
     match client {
         None | Some("") => {
             println!(
                 r#"{{
   "mcpServers": {{
-    "cua-driver": {{
+    "{name}": {{
       "command": "{binary}",
       "args": ["mcp"]
     }}
@@ -2553,16 +2555,16 @@ pub fn run_mcp_config(client: Option<&str>, no_skills: bool) {
             let json = cfg.to_string();
             #[cfg(windows)]
             let json = json.replace('"', "\\\"");
-            println!("claude mcp add-json --scope user cua-driver '{}'", json);
+            println!("claude mcp add-json --scope user {name} '{}'", json);
         }
         Some("codex") => {
-            println!("codex mcp add cua-driver -- {binary} mcp");
+            println!("codex mcp add {name} -- {binary} mcp");
         }
         Some("cursor") => {
             println!(
                 r#"{{
   "mcpServers": {{
-    "cua-driver": {{
+    "{name}": {{
       "command": "{binary}",
       "args": ["mcp"],
       "type": "stdio"
@@ -2572,9 +2574,7 @@ pub fn run_mcp_config(client: Option<&str>, no_skills: bool) {
             );
         }
         Some("openclaw") => {
-            println!(
-                "openclaw mcp set cua-driver '{{\"command\":\"{binary}\",\"args\":[\"mcp\"]}}'"
-            );
+            println!("openclaw mcp set {name} '{{\"command\":\"{binary}\",\"args\":[\"mcp\"]}}'");
         }
         Some("opencode") => {
             let command = serde_json::to_string(&binary).expect("a string serializes");
@@ -2585,7 +2585,7 @@ pub fn run_mcp_config(client: Option<&str>, no_skills: bool) {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {{
     "servers": {{
-      "cua-driver": {{
+      "{name}": {{
         "type": "local",
         "command": [{command}, "mcp"],
         "codemode": false,
@@ -2630,7 +2630,7 @@ pub fn run_mcp_config(client: Option<&str>, no_skills: bool) {
             // both shapes — full file and merge fragment — useful.
             let full = serde_json::json!({
                 "mcpServers": {
-                    "cua-driver": {
+                    name: {
                         "command": normalised,
                         "args": ["mcp"],
                     }
@@ -2679,13 +2679,13 @@ pub fn run_mcp_config(client: Option<&str>, no_skills: bool) {
             // Config: ~/.qwen/settings.json (user) or .qwen/settings.json
             // (project), top-level "mcpServers" keyed by name. It also ships a
             // CLI: `qwen mcp add <name> <command> [args...]`.
-            println!("qwen mcp add cua-driver {binary} mcp");
+            println!("qwen mcp add {name} {binary} mcp");
         }
         Some("droid") | Some("factory") => {
             // Factory Droid CLI. Config: ~/.factory/mcp.json (user) or
             // .factory/mcp.json (folder/project), top-level "mcpServers" with
             // "type":"stdio". The CLI takes command+args as one quoted string.
-            println!("droid mcp add cua-driver \"{binary} mcp\"");
+            println!("droid mcp add {name} \"{binary} mcp\"");
         }
         Some("zcode") => {
             // ZCode by Z.ai (GLM coding harness) — a GUI app. MCP servers are
@@ -2696,7 +2696,7 @@ pub fn run_mcp_config(client: Option<&str>, no_skills: bool) {
             let normalised = binary.replace('\\', "/");
             let full = serde_json::json!({
                 "mcpServers": {
-                    "cua-driver": {
+                    name: {
                         "command": normalised,
                         "args": ["mcp"],
                         "type": "stdio",
@@ -2708,7 +2708,7 @@ pub fn run_mcp_config(client: Option<&str>, no_skills: bool) {
                 "# ZCode (Z.ai) is a GUI app — add via Settings -> MCP Servers ->\n\
                  # New MCP Server (type: stdio), or paste this under \"Full\n\
                  # configuration\". If you use Z.ai's `zai` CLI instead, run:\n\
-                 #   zai mcp add cua-driver --transport stdio --command \"{binary}\" --args mcp\n\
+                 #   zai mcp add {name} --transport stdio --command \"{binary}\" --args mcp\n\
                  {pretty}",
             );
         }
@@ -2723,10 +2723,10 @@ pub fn run_mcp_config(client: Option<&str>, no_skills: bool) {
             println!("# defaults to ~/.dsh. The file is a YAML list of patches: keep the entries");
             println!("# already there, or replace a lone [] with this one.");
             println!("- insert:");
-            println!("    - id: cua-driver");
+            println!("    - id: {name}");
             println!("      name: '@deepseek-ai/dsh-mcp-client'");
             println!("      config:");
-            println!("        serverName: cua-driver");
+            println!("        serverName: {name}");
             println!("        transport: stdio");
             println!("        command: '{command}'");
             println!("        args: [mcp]");
@@ -3855,8 +3855,9 @@ pub fn run_update_cmd(apply: bool, json: bool) {
     }
     if apply && crate::bundle::is_local_installation() {
         eprintln!(
-            "cua-driver-local is managed by scripts/install-local.sh (or install-local.ps1); \
-             refusing to run the release installer from the local product."
+            "{} is built from source by {}; refusing to run the release installer from it.",
+            crate::bundle::LOCAL_CLI_NAME,
+            cua_driver_core::local_identity::INSTALLER,
         );
         process::exit(2);
     }

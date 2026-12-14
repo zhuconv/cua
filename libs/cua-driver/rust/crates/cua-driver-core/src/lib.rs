@@ -15,6 +15,7 @@
 
 pub mod guide;
 pub mod human_control;
+pub mod local_identity;
 pub mod mcp_skills;
 pub mod mcp_wire;
 

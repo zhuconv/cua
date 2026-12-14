@@ -22,6 +22,36 @@ pub const SERVER_NAME: &str = "cua-driver";
 /// The name older versions registered with Claude Code. Still recognised.
 pub const LEGACY_CLAUDE_NAME: &str = "cua-computer-use";
 
+/// The name this driver registers and looks for: [`SERVER_NAME`], or the
+/// source-built product's own (Deskmate Driver in this fork), so the agents it
+/// connects get the tool names its skill uses. [`SERVER_NAME`] stays the name
+/// Cua Spaces' Set up writes, which `--replace` relies on.
+pub fn server_name() -> &'static str {
+    server_name_for(crate::bundle::is_local_installation())
+}
+
+fn server_name_for(local: bool) -> &'static str {
+    if local {
+        cua_driver_core::local_identity::MCP_SERVER_NAME
+    } else {
+        SERVER_NAME
+    }
+}
+
+/// The names an agent may already list this driver under. The source build's
+/// agents may keep upstream's entries beside its own.
+fn known_names() -> &'static [&'static str] {
+    known_names_for(crate::bundle::is_local_installation())
+}
+
+fn known_names_for(local: bool) -> &'static [&'static str] {
+    if local {
+        &[cua_driver_core::local_identity::MCP_SERVER_NAME]
+    } else {
+        &[SERVER_NAME, LEGACY_CLAUDE_NAME]
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Agent {
     Claude,
@@ -118,7 +148,7 @@ impl AgentResult {
             agent,
             status,
             detail: None,
-            server: SERVER_NAME,
+            server: server_name(),
         }
     }
     fn failed(agent: Agent, why: impl Into<String>) -> Self {
@@ -126,7 +156,7 @@ impl AgentResult {
             agent,
             status: Status::Failed,
             detail: Some(why.into()),
-            server: SERVER_NAME,
+            server: server_name(),
         }
     }
 
@@ -418,7 +448,7 @@ fn run_cli(program: &Path, args: &[&str]) -> Result<(), String> {
 
 fn claude_existing(env: &Env) -> Option<Existing> {
     let text = std::fs::read_to_string(env.claude_config_dir.join(".claude.json")).ok()?;
-    Existing::in_json(&text, &[SERVER_NAME, LEGACY_CLAUDE_NAME])
+    Existing::in_json(&text, known_names())
 }
 
 fn connect_claude(env: &Env, cli: &Path, bin: &str, dry_run: bool) -> AgentResult {
@@ -431,7 +461,7 @@ fn connect_claude(env: &Env, cli: &Path, bin: &str, dry_run: bool) -> AgentResul
     let cfg = serde_json::json!({ "command": bin, "args": ["mcp"] }).to_string();
     match run_cli(
         cli,
-        &["mcp", "add-json", "--scope", "user", SERVER_NAME, &cfg],
+        &["mcp", "add-json", "--scope", "user", server_name(), &cfg],
     ) {
         Ok(()) => AgentResult::new(Agent::Claude, Status::Connected),
         Err(e) if e.to_lowercase().contains("already exists") => {
@@ -445,7 +475,7 @@ fn connect_claude(env: &Env, cli: &Path, bin: &str, dry_run: bool) -> AgentResul
 
 fn codex_existing(env: &Env) -> Result<Option<Existing>, String> {
     match std::fs::read_to_string(env.codex_home.join("config.toml")) {
-        Ok(text) => Existing::in_toml(&text, &[SERVER_NAME, LEGACY_CLAUDE_NAME]),
+        Ok(text) => Existing::in_toml(&text, known_names()),
         Err(_) => Ok(None),
     }
 }
@@ -459,7 +489,7 @@ fn connect_codex(env: &Env, cli: &Path, bin: &str, dry_run: bool) -> AgentResult
     if dry_run {
         return AgentResult::new(Agent::Codex, Status::WouldConnect);
     }
-    match run_cli(cli, &["mcp", "add", SERVER_NAME, "--", bin, "mcp"]) {
+    match run_cli(cli, &["mcp", "add", server_name(), "--", bin, "mcp"]) {
         Ok(()) => AgentResult::new(Agent::Codex, Status::Connected),
         Err(e) => AgentResult::failed(Agent::Codex, e),
     }
@@ -486,11 +516,11 @@ pub fn merge_mcp_json(existing: Option<&str>, bin: &str) -> Result<Option<String
     let servers = servers
         .as_object_mut()
         .ok_or_else(|| "mcp.json has an unexpected mcpServers value; left unchanged".to_owned())?;
-    if servers.contains_key(SERVER_NAME) {
+    if servers.contains_key(server_name()) {
         return Ok(None);
     }
     servers.insert(
-        SERVER_NAME.to_owned(),
+        server_name().to_owned(),
         serde_json::json!({ "command": bin, "args": ["mcp"], "type": "stdio" }),
     );
     let mut out = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
@@ -501,7 +531,7 @@ pub fn merge_mcp_json(existing: Option<&str>, bin: &str) -> Result<Option<String
 /// The result for an `mcp.json` that already lists the server.
 fn already(agent: Agent, mcp_json: Option<&str>, bin: &str) -> AgentResult {
     mcp_json
-        .and_then(|text| Existing::in_json(text, &[SERVER_NAME]))
+        .and_then(|text| Existing::in_json(text, &[server_name()]))
         .map_or_else(
             || AgentResult::new(agent, Status::AlreadyConnected),
             |existing| existing.result(agent, bin),
@@ -567,7 +597,7 @@ pub fn merge_droid_settings(
                 .as_object_mut()
         })
         .and_then(|o| {
-            o.entry(SERVER_NAME)
+            o.entry(server_name())
                 .or_insert_with(|| serde_json::json!({}))
                 .as_object_mut()
         })
@@ -617,7 +647,7 @@ fn connect_droid(env: &Env, bin: &str, tools: &serde_json::Value, dry_run: bool)
     // Another driver's server is left as is, ratings included.
     let listed = mcp_json
         .as_deref()
-        .and_then(|text| Existing::in_json(text, &[SERVER_NAME]))
+        .and_then(|text| Existing::in_json(text, &[server_name()]))
         .map(|existing| existing.result(Agent::Droid, bin));
     if let Some(other) = listed.filter(|r| r.status == Status::OtherDriver) {
         return other;
@@ -774,7 +804,7 @@ pub fn run_connect(
             })
             .collect();
         let out = serde_json::json!({
-            "server_name": SERVER_NAME,
+            "server_name": server_name(),
             "dry_run": dry_run,
             "agents": items,
             "ok": !exit_failed(&results),
@@ -796,6 +826,16 @@ pub fn run_connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_source_build_registers_and_looks_for_its_own_server_name() {
+        assert_eq!(server_name_for(true), "deskmate-driver");
+        assert_eq!(known_names_for(true), ["deskmate-driver"]);
+        assert_eq!(server_name_for(false), SERVER_NAME);
+        assert_eq!(known_names_for(false), [SERVER_NAME, LEGACY_CLAUDE_NAME]);
+        // The release build, which these tests run as, keeps upstream's name.
+        assert_eq!(server_name(), "cua-driver");
+    }
 
     #[cfg_attr(not(unix), allow(dead_code))]
     struct Fixture {

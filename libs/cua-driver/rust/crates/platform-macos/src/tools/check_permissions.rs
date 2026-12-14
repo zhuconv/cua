@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use cua_driver_core::{
+    local_identity,
     protocol::ToolResult,
     tool::{ProtectedResourceOwnership, Tool, ToolDef},
 };
@@ -47,8 +48,8 @@ pub async fn request_from_launchservices_host(
 }
 
 fn driver_bundle_id_for_executable(executable: &str) -> Option<&'static str> {
-    if executable.contains("/CuaDriverLocal.app/Contents/MacOS/") {
-        Some("com.trycua.driver.local")
+    if executable.contains(&format!("/{}.app/Contents/MacOS/", local_identity::APP_NAME)) {
+        Some(local_identity::BUNDLE_ID)
     } else if executable.contains("/CuaDriver.app/Contents/MacOS/") {
         Some("com.trycua.driver")
     } else {
@@ -74,8 +75,8 @@ fn direct_capture_evidence_store_for_identity(
     }
     let bundle_id = driver_bundle_id_for_executable(executable)?;
     let state_directory = match bundle_id {
-        "com.trycua.driver.local" => ".cua-driver-local",
-        "com.trycua.driver" => ".cua-driver",
+        local_identity::BUNDLE_ID => format!(".{}", local_identity::NAMESPACE),
+        "com.trycua.driver" => ".cua-driver".to_owned(),
         _ => return None,
     };
     Some(DirectCaptureEvidenceStore::new(
@@ -670,12 +671,19 @@ mod tests {
         );
         assert_eq!(
             driver_bundle_id_for_executable(
-                "/Applications/CuaDriverLocal.app/Contents/MacOS/cua-driver-local"
+                "/Applications/DeskmateDriver.app/Contents/MacOS/deskmate-driver"
             ),
-            Some("com.trycua.driver.local")
+            Some("io.github.zhuconv.deskmate.driver")
         );
         assert_eq!(
-            driver_bundle_id_for_executable("/Users/test/.local/bin/cua-driver-local"),
+            driver_bundle_id_for_executable("/Users/test/.local/bin/deskmate-driver"),
+            None
+        );
+        // Upstream's own source build is not this fork's local product.
+        assert_eq!(
+            driver_bundle_id_for_executable(
+                "/Applications/CuaDriverLocal.app/Contents/MacOS/cua-driver-local"
+            ),
             None
         );
     }
@@ -686,7 +694,7 @@ mod tests {
             std::env::temp_dir().join(format!("cua-direct-capture-test-{}", uuid::Uuid::new_v4()));
         let release = release_evidence_store(&home);
         let local = direct_capture_evidence_store_for_identity(
-            "/Applications/CuaDriverLocal.app/Contents/MacOS/cua-driver-local",
+            "/Applications/DeskmateDriver.app/Contents/MacOS/deskmate-driver",
             &home,
             Some("driver-daemon"),
         )
@@ -711,6 +719,10 @@ mod tests {
             )
             .is_none());
         }
+        local.record_now(true).expect("record local verification");
+        assert!(home
+            .join(".deskmate-driver/direct-capture-verification.json")
+            .is_file());
         std::fs::remove_dir_all(home).expect("remove test home");
     }
 

@@ -671,15 +671,17 @@ fn proxy_knows_tool(cached_tools_list: &serde_json::Value, name: &str) -> bool {
 /// `session_begin`'s arguments, from whoever started this proxy (Deskmate
 /// sets both for its tasks):
 ///
-/// * `keep_visible: "fill"` for CUA_DRIVER_KEEP_VISIBLE=fill. The daemon then
+/// * `keep_visible: "fill"` for DESKMATE_DRIVER_KEEP_VISIBLE=fill. The daemon then
 ///   enlarges each window this session reads to its display's usable area, so
 ///   the person's windows never cover all of it, and puts it back later.
-/// * `tag` for CUA_DRIVER_SESSION_TAG. The daemon reports this connection's
+/// * `tag` for DESKMATE_DRIVER_SESSION_TAG. The daemon reports this connection's
 ///   windows under it, and ends the agent's turn there by it.
 fn session_begin_args() -> Option<serde_json::Value> {
     begin_args(
-        std::env::var("CUA_DRIVER_KEEP_VISIBLE").ok().as_deref(),
-        std::env::var("CUA_DRIVER_SESSION_TAG").ok().as_deref(),
+        std::env::var("DESKMATE_DRIVER_KEEP_VISIBLE")
+            .ok()
+            .as_deref(),
+        std::env::var("DESKMATE_DRIVER_SESSION_TAG").ok().as_deref(),
     )
 }
 

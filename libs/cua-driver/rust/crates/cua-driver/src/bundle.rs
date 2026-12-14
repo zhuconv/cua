@@ -10,19 +10,20 @@
 
 use std::path::Path;
 
+use cua_driver_core::local_identity;
 use cua_driver_core::paths::{AppPaths, LOCAL_NAMESPACE, RELEASE_NAMESPACE};
 
 pub const RELEASE_CLI_NAME: &str = "cua-driver";
-pub const LOCAL_CLI_NAME: &str = "cua-driver-local";
+pub const LOCAL_CLI_NAME: &str = local_identity::CLI_NAME;
 
 #[cfg(target_os = "macos")]
 pub const RELEASE_APP_NAME: &str = "CuaDriver";
 #[cfg(target_os = "macos")]
-pub const LOCAL_APP_NAME: &str = "CuaDriverLocal";
+pub const LOCAL_APP_NAME: &str = local_identity::APP_NAME;
 #[cfg(target_os = "macos")]
 pub const RELEASE_BUNDLE_ID: &str = "com.trycua.driver";
 #[cfg(target_os = "macos")]
-pub const LOCAL_BUNDLE_ID: &str = "com.trycua.driver.local";
+pub const LOCAL_BUNDLE_ID: &str = local_identity::BUNDLE_ID;
 
 pub(crate) fn path_is_local(path: &Path) -> bool {
     let file_name = path
@@ -31,9 +32,13 @@ pub(crate) fn path_is_local(path: &Path) -> bool {
         .unwrap_or_default();
     file_name == LOCAL_CLI_NAME
         || file_name == format!("{LOCAL_CLI_NAME}.exe")
-        || path
-            .components()
-            .any(|component| component.as_os_str().to_str() == Some("CuaDriverLocal.app"))
+        || path.components().any(|component| {
+            component
+                .as_os_str()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".app"))
+                == Some(local_identity::APP_NAME)
+        })
 }
 
 /// Whether this process is the explicitly-installed source-build product.
@@ -107,7 +112,7 @@ pub fn is_executable_inside_cuadriver_app() -> bool {
         .is_some_and(|path| {
             path.to_str().is_some_and(|path| {
                 path.contains("/CuaDriver.app/Contents/MacOS/")
-                    || path.contains("/CuaDriverLocal.app/Contents/MacOS/")
+                    || path.contains(&format!("/{LOCAL_APP_NAME}.app/Contents/MacOS/"))
             })
         })
 }
@@ -132,15 +137,31 @@ mod tests {
     #[test]
     fn local_identity_requires_the_explicit_local_product_name() {
         assert!(path_is_local(Path::new(
-            "/Applications/CuaDriverLocal.app/Contents/MacOS/cua-driver-local"
+            "/Applications/DeskmateDriver.app/Contents/MacOS/deskmate-driver"
         )));
         assert!(path_is_local(Path::new(
-            "/dev/.cua-driver-local/cua-driver-local.exe"
+            "/dev/.deskmate-driver/deskmate-driver.exe"
+        )));
+        assert!(path_is_local(Path::new(
+            "/Users/me/.deskmate-driver/packages/current/DeskmateDriver.app/Contents/MacOS/other"
         )));
         assert!(!path_is_local(Path::new(
             "/Applications/CuaDriver.app/Contents/MacOS/cua-driver"
         )));
-        assert!(!path_is_local(Path::new("/tmp/cua-driver-local-test")));
+        assert!(!path_is_local(Path::new("/tmp/deskmate-driver-test")));
+        // Upstream's own source build is another product, not this one.
+        assert!(!path_is_local(Path::new(
+            "/Applications/CuaDriverLocal.app/Contents/MacOS/cua-driver-local"
+        )));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_local_product_is_deskmate_driver() {
+        assert_eq!(LOCAL_CLI_NAME, "deskmate-driver");
+        assert_eq!(LOCAL_APP_NAME, "DeskmateDriver");
+        assert_eq!(LOCAL_BUNDLE_ID, "io.github.zhuconv.deskmate.driver");
+        assert_eq!(LOCAL_NAMESPACE, "deskmate-driver");
     }
 
     #[cfg(target_os = "windows")]

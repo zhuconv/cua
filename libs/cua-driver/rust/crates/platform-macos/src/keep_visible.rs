@@ -13,7 +13,7 @@
 //! never judged fully covered by the person's normal windows (measured
 //! 2026-12-10: behind a full-size window, a window of the same size or inset by
 //! up to 16 pt stayed visible; inset by 24 pt it was covered). When an MCP proxy
-//! asks for it at `session_begin` (`CUA_DRIVER_KEEP_VISIBLE=fill`), the first
+//! asks for it at `session_begin` (`DESKMATE_DRIVER_KEEP_VISIBLE=fill`), the first
 //! read of a window in that session enlarges the window to that area. The
 //! window goes back to its old frame when the viewer gives it back
 //! ([`give_back`], at the end of the agent's turn) or when the proxy

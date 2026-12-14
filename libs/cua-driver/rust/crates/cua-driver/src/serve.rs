@@ -73,7 +73,7 @@ fn begin_keep_visible(req: &cua_driver_core::daemon::DaemonRequest, session: &st
     let _ = (req, session);
 }
 
-/// The proxy's starter tagged its connection (CUA_DRIVER_SESSION_TAG; Agent
+/// The proxy's starter tagged its connection (DESKMATE_DRIVER_SESSION_TAG; Agent
 /// Watch tags each task's agent): its windows are reported under the tag, and
 /// its turn can be ended by it.
 fn begin_tag(req: &cua_driver_core::daemon::DaemonRequest, transport: &str) {
