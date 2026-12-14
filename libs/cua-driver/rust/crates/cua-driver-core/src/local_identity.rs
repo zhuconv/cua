@@ -20,6 +20,10 @@ pub const CLI_NAME: &str = "deskmate-driver";
 /// agent's tools are `mcp__deskmate-driver__*`, as the skill names them.
 pub const MCP_SERVER_NAME: &str = "deskmate-driver";
 
+/// The name a person reads: the app's name in macOS (its CFBundleName and
+/// CFBundleDisplayName) and the product named in what the CLI prints.
+pub const DISPLAY_NAME: &str = "Deskmate Driver";
+
 /// The macOS app bundle, without `.app`: `/Applications/DeskmateDriver.app`.
 pub const APP_NAME: &str = "DeskmateDriver";
 
@@ -42,6 +46,7 @@ mod tests {
         assert_eq!(NAMESPACE, "deskmate-driver");
         assert_eq!(CLI_NAME, "deskmate-driver");
         assert_eq!(MCP_SERVER_NAME, "deskmate-driver");
+        assert_eq!(DISPLAY_NAME, "Deskmate Driver");
         assert_eq!(APP_NAME, "DeskmateDriver");
         assert_eq!(BUNDLE_ID, "io.github.zhuconv.deskmate.driver");
         assert_eq!(crate::paths::LOCAL_NAMESPACE, NAMESPACE);

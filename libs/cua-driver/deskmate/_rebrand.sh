@@ -16,6 +16,7 @@ DESKMATE_SKILL_SOURCE="$DESKMATE_DIR/../rust/Skills/cua-driver"
 DESKMATE_BUNDLE_SOURCE="$DESKMATE_DIR/../rust/scripts/CuaDriverBundle"
 
 DESKMATE_CLI="deskmate-driver"
+DESKMATE_DISPLAY_NAME="Deskmate Driver"
 DESKMATE_APP="/Applications/DeskmateDriver.app"
 DESKMATE_BUNDLE_ID="io.github.zhuconv.deskmate.driver"
 DESKMATE_SKILL_POINTER='> **Deskmate Driver:** read [DESKMATE.md](DESKMATE.md) first. Its rules come before the rest of this skill.'
@@ -26,14 +27,16 @@ deskmate_die() {
 }
 
 # Upstream's names for its source-built product -> Deskmate Driver's, longest
-# first, and its installer's path -> ours (the hints that name it). The signing
-# identity "CuaDriver Local Signing (cua-driver-rs)", its keychain and the
+# first, the product's name in what the scripts print (the install hints), and
+# its installer's path -> ours (the hints that name it). The signing identity
+# "CuaDriver Local Signing (cua-driver-rs)", its keychain and the
 # CUA_DRIVER_LOCAL_SIGNING_* settings keep their names.
 deskmate_rebrand() {
     sed -e 's/com\.trycua\.cua-driver-local/io.github.zhuconv.deskmate-driver/g' \
         -e 's/com\.trycua\.driver\.local/io.github.zhuconv.deskmate.driver/g' \
         -e 's/CuaDriverLocal/DeskmateDriver/g' \
-        -e 's/Cua Driver Local/Deskmate Driver/g' \
+        -e "s/Cua Driver Local/$DESKMATE_DISPLAY_NAME/g" \
+        -e "s/Cua Driver/$DESKMATE_DISPLAY_NAME/g" \
         -e 's/cua-driver-local/deskmate-driver/g' \
         -e 's|libs/cua-driver/scripts/install-local\.sh|libs/cua-driver/deskmate/install.sh|g'
 }
@@ -91,8 +94,8 @@ deskmate_check_usage_texts() {
     if printf '%s\n' "$texts" | grep -qi -e 'cua driver' -e 'cuadriver' -e 'cua-driver'; then
         deskmate_die "a permission prompt in $1 still names Cua Driver; update $DESKMATE_DIR/_rebrand.sh"
     fi
-    printf '%s\n' "$texts" | grep -q 'Deskmate Driver' \
-        || deskmate_die "no permission prompt in $1 names Deskmate Driver; update $DESKMATE_DIR/_rebrand.sh"
+    printf '%s\n' "$texts" | grep -qF "$DESKMATE_DISPLAY_NAME" \
+        || deskmate_die "no permission prompt in $1 names $DESKMATE_DISPLAY_NAME; update $DESKMATE_DIR/_rebrand.sh"
 }
 
 # Writes a copy of upstream's app bundle template to $1 whose Info.plist says
@@ -104,7 +107,7 @@ deskmate_generate_bundle_template() {
         || deskmate_die "no app bundle template at $DESKMATE_BUNDLE_SOURCE"
     rm -rf "$out"
     cp -R "$DESKMATE_BUNDLE_SOURCE" "$out"
-    sed -e 's/Cua Driver/Deskmate Driver/g' "$DESKMATE_BUNDLE_SOURCE/Contents/Info.plist" \
+    sed -e "s/Cua Driver/$DESKMATE_DISPLAY_NAME/g" "$DESKMATE_BUNDLE_SOURCE/Contents/Info.plist" \
         >"$out/Contents/Info.plist"
     deskmate_check_usage_texts "$out/Contents/Info.plist"
 }
@@ -162,6 +165,10 @@ deskmate_generate_install() {
         -e 's|"\$REPO_ROOT/scripts/CuaDriverBundle"|"$DESKMATE_GENERATED/DeskmateDriverBundle"|' \
         >"$installer"
     deskmate_check_no_old_names "$installer" "$signing" "$out/post-install-hints.txt"
+    local file
+    for file in "$installer" "$signing" "$out/post-install-hints.txt"; do
+        deskmate_check_lacks "$file" "Cua Driver"
+    done
     # shellcheck disable=SC2016
     {
         deskmate_check_has "$installer" '"$DESKMATE_GENERATED/_local-signing.sh"'
@@ -191,6 +198,7 @@ deskmate_generate_uninstall() {
     deskmate_rebrand <"$DESKMATE_UPSTREAM_SCRIPTS/uninstall-local.sh" \
         | sed -e 's|/skills/cua-driver"|/skills/deskmate-driver"|g' >"$uninstaller"
     deskmate_check_no_old_names "$uninstaller"
+    deskmate_check_lacks "$uninstaller" "Cua Driver"
     deskmate_check_lacks "$uninstaller" '/skills/cua-driver"'
     deskmate_check_has "$uninstaller" '/skills/deskmate-driver"'
     # shellcheck disable=SC2016

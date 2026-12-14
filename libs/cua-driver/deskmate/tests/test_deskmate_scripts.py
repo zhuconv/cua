@@ -78,8 +78,16 @@ def generated(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 def test_shell_and_rust_agree_on_the_names() -> None:
     rust = _rust_identity()
-    shell = _bash('printf "%s\\n" "$DESKMATE_CLI" "$DESKMATE_APP" "$DESKMATE_BUNDLE_ID"').split()
-    assert shell == [rust["CLI_NAME"], f"/Applications/{rust['APP_NAME']}.app", rust["BUNDLE_ID"]]
+    shell = _bash(
+        'printf "%s\\n" "$DESKMATE_CLI" "$DESKMATE_APP" "$DESKMATE_BUNDLE_ID" "$DESKMATE_DISPLAY_NAME"'
+    ).splitlines()
+    assert shell == [
+        rust["CLI_NAME"],
+        f"/Applications/{rust['APP_NAME']}.app",
+        rust["BUNDLE_ID"],
+        rust["DISPLAY_NAME"],
+    ]
+    assert rust["DISPLAY_NAME"] == "Deskmate Driver"
     assert rust["NAMESPACE"] == rust["CLI_NAME"] == rust["MCP_SERVER_NAME"] == "deskmate-driver"
     assert rust["BUNDLE_ID"] == "io.github.zhuconv.deskmate.driver"
     assert (REPO_ROOT / rust["INSTALLER"]).is_file()
@@ -179,8 +187,11 @@ def test_generated_installer_installs_deskmate_driver_and_keeps_the_signing_iden
     assert '"$HOME/Library/Keychains/cua-driver-signing.keychain-db"' in signing
     assert 'local bundle_id="io.github.zhuconv.deskmate.driver"' in signing
     assert "bash libs/cua-driver/deskmate/install.sh --require-stable-signing" in signing
-    for text in (installer, signing):
-        for name in OLD_NAMES:
+    hints = (generated / "post-install-hints.txt").read_text(encoding="utf-8")
+    assert "every dialog and\n     Settings entry names Deskmate Driver, not your terminal." in hints
+    uninstaller = (generated / "uninstall-local.sh").read_text(encoding="utf-8")
+    for text in (installer, signing, hints, uninstaller):
+        for name in (*OLD_NAMES, "Cua Driver"):
             assert name not in text, name
     for script in ("_install-local-rust.sh", "_local-signing.sh", "uninstall-local.sh"):
         subprocess.run(["/bin/bash", "-n", str(generated / script)], check=True)
@@ -341,6 +352,8 @@ chmod +x "$CARGO_TARGET_DIR/release/cua-driver" "$CARGO_TARGET_DIR/release/cua-c
     assert not (home / ".cua-driver-local").exists()
     assert not (home / "elsewhere").exists()
     assert "deskmate-driver skills install" in result.stdout
+    assert "Settings entry names Deskmate Driver, not your terminal." in result.stdout
+    assert "Cua Driver" not in result.stdout
 
 
 def test_uninstall_removes_deskmate_driver_and_leaves_cua_driver_local(tmp_path: Path) -> None:

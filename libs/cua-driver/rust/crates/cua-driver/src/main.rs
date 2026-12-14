@@ -21,7 +21,27 @@
 //! while its socket loop runs in the background. MCP and CLI client processes
 //! never initialize the platform tool registry.
 
+// What this crate prints passes through `brand::text`, so the source-built
+// product (Deskmate Driver in this fork) names itself; see brand.rs. Defined
+// before the modules so they all use these in place of std's.
+macro_rules! println {
+    () => { ::std::println!() };
+    ($($arg:tt)*) => { ::std::println!("{}", $crate::brand::text(&::std::format!($($arg)*))) };
+}
+macro_rules! eprintln {
+    () => { ::std::eprintln!() };
+    ($($arg:tt)*) => { ::std::eprintln!("{}", $crate::brand::text(&::std::format!($($arg)*))) };
+}
+macro_rules! print {
+    ($($arg:tt)*) => { ::std::print!("{}", $crate::brand::text(&::std::format!($($arg)*))) };
+}
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($arg:tt)*) => { ::std::eprint!("{}", $crate::brand::text(&::std::format!($($arg)*))) };
+}
+
 mod autostart;
+mod brand;
 mod broken_pipe;
 mod bundle;
 mod check_update_tool;
@@ -534,6 +554,7 @@ fn dispatch() -> i32 {
     {
         return 0;
     }
+    brand::start();
     broken_pipe::install_for_finite_command_from_argv();
     maybe_wrap_finite_command();
 
@@ -545,6 +566,7 @@ fn dispatch() -> i32 {
     if !telemetry::is_wrapped_cli_child() && !matches!(&command, cli::Command::Telemetry(_)) {
         telemetry::spawn_first_run_registration_worker();
     }
+    brand::scope(&command);
     match command {
         cli::Command::Telemetry(command) => {
             run_telemetry_command(command);

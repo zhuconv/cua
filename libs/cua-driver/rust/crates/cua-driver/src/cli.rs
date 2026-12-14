@@ -625,8 +625,8 @@ pub fn parse_command() -> Command {
         println!();
         println!("permissions options (macOS):");
         println!("  cua-driver permissions status   Show whether Cua Driver can use your mouse and keyboard (Accessibility)");
-        println!("                                  and see your screen (Screen Recording). Never asks for anything. If Cua");
-        println!("                                  Driver isn't running, it starts briefly in the background to check, so");
+        println!("                                  and see your screen (Screen Recording). Never asks for anything.");
+        println!("                                  If Cua Driver isn't running, it starts briefly in the background to check, so");
         println!("                                  the answer is Cua Driver's own, not your terminal's. Add --json for data.");
         println!("  cua-driver permissions grant    Open a short guide that walks you through both switches in System");
         println!("                                  Settings, one at a time, then takes a test screenshot to confirm.");
