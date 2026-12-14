@@ -286,6 +286,11 @@ struct Held {
     holder: Holder,
     /// Agent sessions (cursor keys) this hold stops until each claims again.
     sessions: BTreeSet<String>,
+    /// The tags of the connections that handed the window off: the agents the
+    /// person's answer to a `foreground` hand-off is for. Kept here because
+    /// the agent's turn usually ends while it waits, and with it the record of
+    /// where its sessions worked.
+    tags: BTreeSet<String>,
     since_ms: u64,
 }
 
@@ -468,9 +473,8 @@ struct Control {
     /// tags each task's agent, to learn where it works and end its turn there.
     tags: HashMap<String, String>,
     /// The person's answers to tagged agents that asked to work in front of an
-    /// app, by (tag, pid): `true` allows it, `false` refuses it, until the
-    /// agent's turn ends.
-    foreground: HashMap<(String, i64), bool>,
+    /// app, by (tag, pid).
+    foreground: HashMap<(String, i64), Answer>,
     clock: u64,
 }
 
@@ -537,7 +541,7 @@ impl Control {
     /// Untagged connections (the person's own agents in a terminal, the
     /// viewer's) are not asked.
     fn foreground_stop(
-        &self,
+        &mut self,
         tool: &str,
         session: Option<&str>,
         args: &Value,
@@ -558,14 +562,21 @@ impl Control {
                 .unwrap_or(WindowRef { pid, window_id: 0 }),
             None => last.unwrap_or(WindowRef { pid: 0, window_id: 0 }),
         };
+        let tag = tag.clone();
         let answer = match target {
-            Some(target) => self.foreground.get(&(tag.clone(), target.pid)).copied(),
+            Some(target) => self.foreground.get_mut(&(tag, target.pid)).map(|answer| {
+                answer.spent = true;
+                answer.allow
+            }),
             // Input on the desktop names no app: any app the person allowed will do.
             None => self
                 .foreground
-                .iter()
-                .filter(|((tagged, _), _)| tagged == tag)
-                .map(|(_, allowed)| *allowed)
+                .iter_mut()
+                .filter(|((tagged, _), _)| *tagged == tag)
+                .map(|(_, answer)| {
+                    answer.spent = true;
+                    answer.allow
+                })
                 .max(),
         };
         match answer {
@@ -594,10 +605,20 @@ impl Control {
             window,
             holder,
             sessions,
+            tags: BTreeSet::new(),
             since_ms: unix_ms(),
         });
         self.held.last_mut().expect("just pushed")
     }
+}
+
+/// The person's answer to an agent that asked to work in front of an app. It
+/// holds until the end of a turn in which a call used it: the turn that asked
+/// usually ends while the agent waits, before or after the person answers.
+#[derive(Clone, Copy, Debug)]
+struct Answer {
+    allow: bool,
+    spent: bool,
 }
 
 /// Control state of every window a person holds. See the module docs.
@@ -821,15 +842,21 @@ impl ControlState {
             ) {
                 return Err("the agent did not ask to work in front of that window");
             }
-            let tags: BTreeSet<String> = held
-                .sessions
-                .iter()
-                .filter_map(|session| control.last_window.get(session)?.transport.as_ref())
-                .filter_map(|transport| control.tags.get(transport))
-                .cloned()
-                .collect();
+            let mut tags = held.tags.clone();
+            tags.extend(
+                held.sessions
+                    .iter()
+                    .filter_map(|session| control.last_window.get(session)?.transport.as_ref())
+                    .filter_map(|transport| control.tags.get(transport))
+                    .cloned(),
+            );
+            if tags.is_empty() {
+                return Err("the agent that asked is gone");
+            }
             for tag in tags {
-                control.foreground.insert((tag, window.pid), allow);
+                control
+                    .foreground
+                    .insert((tag, window.pid), Answer { allow, spent: false });
             }
             let held = control.held_mut(window).expect("found above");
             if held.sessions.is_empty() {
@@ -870,23 +897,27 @@ impl ControlState {
         self.changed();
     }
 
-    /// An agent session hands `window` to the person with a message.
+    /// An agent session hands `window` to the person with a message, through
+    /// MCP connection `transport` when it has one.
     pub fn hand_off(
         &self,
         session: &str,
         window: WindowRef,
         message: String,
         reason: HandOffReason,
+        transport: Option<&str>,
     ) -> HeldView {
         let now = Instant::now();
         let view = {
             let mut control = self.lock();
             control.settle(now);
+            let tag = transport.and_then(|transport| control.tags.get(transport)).cloned();
             let holder = Holder::HandedOff { message, reason };
             let held = control.hold(window, holder.clone());
             held.holder = holder;
             held.since_ms = unix_ms();
             held.sessions.insert(session.to_owned());
+            held.tags.extend(tag);
             held.view(now)
         };
         self.changed();
@@ -1011,7 +1042,9 @@ impl ControlState {
                 !done
             });
             let still: Vec<WindowRef> = control.last_window.values().map(|s| s.window).collect();
-            control.foreground.retain(|(tagged, _), _| tagged != tag);
+            control
+                .foreground
+                .retain(|(tagged, _), answer| tagged != tag || !answer.spent);
             control.held.retain(|held| {
                 !(matches!(held.holder, Holder::Asking { .. })
                     && left.contains(&held.window)
@@ -1193,7 +1226,7 @@ impl Tool for HandOffTool {
             )
             .with_structured(json!({ "code": "invalid_arguments" }));
         };
-        CONTROL.hand_off(session, window, message.to_owned(), reason);
+        CONTROL.hand_off(session, window, message.to_owned(), reason, transport_key(&args));
         ToolResult::text(format!(
             "Handed window {} (pid {}) to the person watching. Tell the user what to do and wait; \
              after they hand it back, call claim_control, then read the window again.",
@@ -1658,6 +1691,7 @@ mod tests {
             W,
             "Sign in with your password, then press Hand back.".into(),
             HandOffReason::SignIn,
+            None,
         );
         assert_eq!(view.state, "handed_off");
         assert_eq!(view.reason, Some(HandOffReason::SignIn));
@@ -1758,7 +1792,7 @@ mod tests {
 
         // Only an agent that asked can be answered.
         assert!(state.decide_foreground(W, true).is_err());
-        state.hand_off("a", W, "Bring Slack to the front to read it".into(), HandOffReason::Foreground);
+        state.hand_off("a", W, "Bring Slack to the front to read it".into(), HandOffReason::Foreground, Some("conn-a"));
         let view = state.decide_foreground(W, true).unwrap().unwrap();
         assert_eq!(view.state, "released");
         // It claims the window, then works in front of that app, any of its windows.
@@ -1793,9 +1827,9 @@ mod tests {
         let state = ControlState::new();
         state.tag_transport("conn-a", "task-1");
         state.admit("click", Some("a"), &through(W, "conn-a"), None).await.unwrap();
-        state.hand_off("a", W, "Click the video's play button".into(), HandOffReason::Foreground);
+        state.hand_off("a", W, "Click the video's play button".into(), HandOffReason::Foreground, Some("conn-a"));
         // Another reason's hand-off isn't a question about the front.
-        state.hand_off("b", OTHER, "Sign in".into(), HandOffReason::SignIn);
+        state.hand_off("b", OTHER, "Sign in".into(), HandOffReason::SignIn, None);
         assert!(state.decide_foreground(OTHER, false).is_err());
 
         state.decide_foreground(W, false).unwrap();
@@ -1811,5 +1845,36 @@ mod tests {
         )));
         // The background stays open to it.
         state.admit("click", Some("a"), &through(W, "conn-a"), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_yes_reaches_the_agent_whose_turn_ended_while_it_waited() {
+        let state = ControlState::new();
+        state.tag_transport("conn-a", "task-1");
+        state
+            .admit("bring_to_front", Some("a"), &through(W, "conn-a"), None)
+            .await
+            .unwrap_err();
+        state.hand_off("a", W, "Bring it to the front".into(), HandOffReason::Foreground, Some("conn-a"));
+        // The turn that asked ends while the agent waits: the app tells the driver so.
+        state.agent_done("task-1");
+        state.decide_foreground(W, true).unwrap();
+        // The turn's end can also come after the answer: an answer no call used yet stays.
+        state.agent_done("task-1");
+        state.claim("a").unwrap();
+        state
+            .admit("bring_to_front", Some("a"), &through(W, "conn-a"), None)
+            .await
+            .unwrap();
+        // Used in this turn, it goes when this turn ends.
+        state.agent_done("task-1");
+        assert_eq!(
+            state
+                .admit("bring_to_front", Some("a"), &through(W, "conn-a"), None)
+                .await
+                .unwrap_err()
+                .reason,
+            StopReason::ForegroundNeedsYes
+        );
     }
 }
