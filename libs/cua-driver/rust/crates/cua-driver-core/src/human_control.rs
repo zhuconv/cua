@@ -112,22 +112,59 @@ pub enum HandOffReason {
     Irreversible,
     /// A CAPTCHA or another check that a human is present.
     HumanCheck,
+    /// Working in front of the person: bringing a window to the front, or
+    /// input that moves their pointer. A Deskmate task's agent asks this way,
+    /// and the person allows it or not ([`ControlState::decide_foreground`]).
+    Foreground,
     /// Any other step only the person can do.
     Other,
 }
 
 impl HandOffReason {
-    pub const NAMES: [&'static str; 4] = ["sign_in", "irreversible", "human_check", "other"];
+    pub const NAMES: [&'static str; 5] =
+        ["sign_in", "irreversible", "human_check", "foreground", "other"];
 
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "sign_in" => Some(Self::SignIn),
             "irreversible" => Some(Self::Irreversible),
             "human_check" => Some(Self::HumanCheck),
+            "foreground" => Some(Self::Foreground),
             "other" => Some(Self::Other),
             _ => None,
         }
     }
+}
+
+/// The code of a refusal for working in front without the person's yes.
+pub const FOREGROUND_NEEDS_YES: &str = "foreground_needs_yes";
+
+/// Whether an agent call works in front of the person: it brings a window to
+/// the front, sends input in the foreground (which moves their pointer and
+/// raises the window), or sends input to the desktop itself.
+pub fn is_foreground_call(tool: &str, args: &Value) -> bool {
+    const DESKTOP_INPUT: &[&str] = &[
+        "click",
+        "double_click",
+        "right_click",
+        "type_text",
+        "press_key",
+        "hotkey",
+        "scroll",
+        "drag",
+        "move_cursor",
+    ];
+    tool == "bring_to_front"
+        || args
+            .get("delivery_mode")
+            .and_then(Value::as_str)
+            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("foreground"))
+        || (DESKTOP_INPUT.contains(&tool)
+            && args
+                .get("target")
+                .and_then(|target| target.get("kind"))
+                .and_then(Value::as_str)
+                == Some("desktop"))
 }
 
 /// Why an agent call was refused.
@@ -140,6 +177,10 @@ pub enum StopReason {
     HandedOff,
     /// The person handed the window back; the session has not claimed it yet.
     HandedBack,
+    /// A Deskmate task's agent asked to work in front without the person's yes.
+    ForegroundNeedsYes,
+    /// The person said no to working in front of this app, for this turn.
+    ForegroundRefused,
 }
 
 impl StopReason {
@@ -148,6 +189,8 @@ impl StopReason {
             Self::ManualTakeover => "manual_takeover",
             Self::HandedOff => "handed_off",
             Self::HandedBack => "handed_back",
+            Self::ForegroundNeedsYes => "needs_yes",
+            Self::ForegroundRefused => "refused",
         }
     }
 }
@@ -184,14 +227,32 @@ impl Stop {
                  window again before acting: it may have changed while they had it.",
                 capitalize(&claim)
             ),
+            StopReason::ForegroundNeedsYes => format!(
+                "Working in front of the user needs their yes in this task: bringing a window to \
+                 the front, input with delivery_mode \"foreground\" and input on the desktop move \
+                 their pointer and their windows. Keep to the background: element tokens, \
+                 set_value, invoke_menu, delivery_mode \"background\". If only the front will do, \
+                 call hand_off on window {window_id} (pid {pid}) with reason \"foreground\" and a \
+                 message that says what you want to do there and why, then wait. If they allow it, \
+                 they hand the window back: {claim}, then try again. If they don't, carry on in \
+                 the background, or stop and tell them what you couldn't do."
+            ),
+            StopReason::ForegroundRefused => format!(
+                "The user said no to working in front of pid {pid} for this turn. Carry on in the \
+                 background, or stop and tell them what you couldn't do."
+            ),
+        };
+        let code = match self.reason {
+            StopReason::ForegroundNeedsYes | StopReason::ForegroundRefused => FOREGROUND_NEEDS_YES,
+            _ => USER_IN_CONTROL,
         };
         ToolResult::error(message.clone()).with_structured(json!({
             "status": "refused",
-            "code": USER_IN_CONTROL,
+            "code": code,
             "reason": self.reason.as_str(),
             "pid": pid,
             "window_id": window_id,
-            "refusal": { "code": USER_IN_CONTROL, "message": message },
+            "refusal": { "code": code, "message": message },
         }))
     }
 }
@@ -406,6 +467,10 @@ struct Control {
     /// The tag each MCP connection's proxy was started with: Deskmate
     /// tags each task's agent, to learn where it works and end its turn there.
     tags: HashMap<String, String>,
+    /// The person's answers to tagged agents that asked to work in front of an
+    /// app, by (tag, pid): `true` allows it, `false` refuses it, until the
+    /// agent's turn ends.
+    foreground: HashMap<(String, i64), bool>,
     clock: u64,
 }
 
@@ -465,6 +530,55 @@ impl Control {
             .filter(|(_, seen)| seen.window == window)
             .map(|(session, _)| session.clone())
             .collect()
+    }
+
+    /// A call that works in front of the person, from a connection Deskmate
+    /// tagged, stops unless the person allowed its agent that app this turn.
+    /// Untagged connections (the person's own agents in a terminal, the
+    /// viewer's) are not asked.
+    fn foreground_stop(
+        &self,
+        tool: &str,
+        session: Option<&str>,
+        args: &Value,
+        target: Option<Target>,
+    ) -> Option<Stop> {
+        if !is_foreground_call(tool, args) {
+            return None;
+        }
+        let tag = transport_key(args).and_then(|transport| self.tags.get(transport))?;
+        let last = session.and_then(|session| self.last_window.get(session)).map(|seen| seen.window);
+        let window = match target {
+            Some(Target {
+                pid,
+                window_id: Some(window_id),
+            }) => WindowRef { pid, window_id },
+            Some(Target { pid, window_id: None }) => last
+                .filter(|window| window.pid == pid)
+                .unwrap_or(WindowRef { pid, window_id: 0 }),
+            None => last.unwrap_or(WindowRef { pid: 0, window_id: 0 }),
+        };
+        let answer = match target {
+            Some(target) => self.foreground.get(&(tag.clone(), target.pid)).copied(),
+            // Input on the desktop names no app: any app the person allowed will do.
+            None => self
+                .foreground
+                .iter()
+                .filter(|((tagged, _), _)| tagged == tag)
+                .map(|(_, allowed)| *allowed)
+                .max(),
+        };
+        match answer {
+            Some(true) => None,
+            Some(false) => Some(Stop {
+                reason: StopReason::ForegroundRefused,
+                window,
+            }),
+            None => Some(Stop {
+                reason: StopReason::ForegroundNeedsYes,
+                window,
+            }),
+        }
     }
 
     fn held_mut(&mut self, window: WindowRef) -> Option<&mut Held> {
@@ -558,6 +672,9 @@ impl ControlState {
                             if let (true, Some(session)) = (agents, session) {
                                 control.note(session, window, transport_key(args));
                             }
+                        }
+                        if let Some(stop) = control.foreground_stop(tool, session, args, target) {
+                            return Err(stop);
                         }
                         None
                     }
@@ -675,6 +792,57 @@ impl ControlState {
         };
         self.changed();
         view
+    }
+
+    /// The person answers an agent that handed `window` off to work in front
+    /// of its app (reason `foreground`): `allow` lets the agents it stopped
+    /// work in front of that app until their turn ends; otherwise they are
+    /// refused there for the turn. Either way the window is handed back, so
+    /// each claims it and goes on.
+    pub fn decide_foreground(
+        &self,
+        window: WindowRef,
+        allow: bool,
+    ) -> Result<Option<HeldView>, &'static str> {
+        let now = Instant::now();
+        let view = {
+            let mut guard = self.lock();
+            let control = &mut *guard;
+            control.settle(now);
+            let Some(held) = control.held.iter().find(|held| held.window == window) else {
+                return Err("no agent asks about that window");
+            };
+            if !matches!(
+                held.holder,
+                Holder::HandedOff {
+                    reason: HandOffReason::Foreground,
+                    ..
+                }
+            ) {
+                return Err("the agent did not ask to work in front of that window");
+            }
+            let tags: BTreeSet<String> = held
+                .sessions
+                .iter()
+                .filter_map(|session| control.last_window.get(session)?.transport.as_ref())
+                .filter_map(|transport| control.tags.get(transport))
+                .cloned()
+                .collect();
+            for tag in tags {
+                control.foreground.insert((tag, window.pid), allow);
+            }
+            let held = control.held_mut(window).expect("found above");
+            if held.sessions.is_empty() {
+                control.held.retain(|held| held.window != window);
+                None
+            } else {
+                held.holder = Holder::Released;
+                held.since_ms = unix_ms();
+                Some(held.view(now))
+            }
+        };
+        self.changed();
+        Ok(view)
     }
 
     /// The person's viewer went away while `window` was theirs. A question
@@ -843,6 +1011,7 @@ impl ControlState {
                 !done
             });
             let still: Vec<WindowRef> = control.last_window.values().map(|s| s.window).collect();
+            control.foreground.retain(|(tagged, _), _| tagged != tag);
             control.held.retain(|held| {
                 !(matches!(held.holder, Holder::Asking { .. })
                     && left.contains(&held.window)
@@ -945,7 +1114,8 @@ impl Tool for HandOffTool {
             description: "Hand the window you are operating to the person watching you, for a \
                 step only they can do: signing in with a password, code or passkey you were not \
                 given (`sign_in`), paying or sharing beyond the user's own accounts \
-                (`irreversible`), a CAPTCHA or other human check (`human_check`), or another \
+                (`irreversible`), a CAPTCHA or other human check (`human_check`), working in \
+                front of them when a refusal says it needs their yes (`foreground`), or another \
                 manual step (`other`). `message` tells them exactly what to do; their viewer shows \
                 it until they hand the window back. Until then every call of this session, and \
                 every call on that window, is refused with `user_in_control`. Tell the user what \
@@ -967,7 +1137,7 @@ impl Tool for HandOffTool {
                     "reason": {
                         "type": "string",
                         "enum": HandOffReason::NAMES,
-                        "description": "sign_in, irreversible, human_check or other."
+                        "description": "sign_in, irreversible, human_check, foreground or other."
                     },
                     "pid": { "type": "integer", "description": "Owner of the window to hand over." },
                     "window_id": { "type": "integer", "description": "The window to hand over." },
@@ -1002,7 +1172,7 @@ impl Tool for HandOffTool {
             .and_then(HandOffReason::parse)
         else {
             return ToolResult::error(
-                "hand_off.reason must be sign_in, irreversible, human_check or other.",
+                "hand_off.reason must be sign_in, irreversible, human_check, foreground or other.",
             )
             .with_structured(json!({ "code": "invalid_arguments" }));
         };
@@ -1544,5 +1714,102 @@ mod tests {
             text.contains("claim_control with session 'fill-form-2'"),
             "{text}"
         );
+    }
+
+    fn foreground(window: WindowRef, transport: &str) -> Value {
+        json!({
+            "pid": window.pid,
+            "window_id": window.window_id,
+            "delivery_mode": "foreground",
+            "_transport_session_id": transport,
+        })
+    }
+
+    #[test]
+    fn foreground_calls_are_the_ones_that_work_in_front_of_the_person() {
+        assert!(is_foreground_call("bring_to_front", &json!({"pid": 1})));
+        assert!(is_foreground_call("click", &json!({"pid": 1, "delivery_mode": "Foreground"})));
+        assert!(is_foreground_call("click", &json!({"target": {"kind": "desktop"}, "x": 1, "y": 2})));
+        assert!(!is_foreground_call("click", &json!({"pid": 1, "delivery_mode": "background"})));
+        assert!(!is_foreground_call("get_desktop_state", &json!({"target": {"kind": "desktop"}})));
+        assert!(!is_foreground_call("launch_app", &json!({"bundle_id": "com.apple.TextEdit"})));
+    }
+
+    #[tokio::test]
+    async fn a_tagged_agent_works_in_front_only_once_the_person_allows_it() {
+        let state = ControlState::new();
+        state.tag_transport("conn-a", "task-1");
+        // The person's own agents (untagged connections) are not asked.
+        state
+            .admit("bring_to_front", Some("terminal"), &through(OTHER, "conn-b"), None)
+            .await
+            .unwrap();
+        // In the background a tagged agent goes on; in front it needs a yes.
+        state.admit("click", Some("a"), &through(W, "conn-a"), None).await.unwrap();
+        let stop = state
+            .admit("click", Some("a"), &foreground(W, "conn-a"), None)
+            .await
+            .unwrap_err();
+        assert_eq!((stop.reason, stop.window), (StopReason::ForegroundNeedsYes, W));
+        let result = stop.into_result(None);
+        let structured = result.structured_content.clone().unwrap();
+        assert_eq!(structured["code"], FOREGROUND_NEEDS_YES);
+        assert_eq!(structured["reason"], "needs_yes");
+
+        // Only an agent that asked can be answered.
+        assert!(state.decide_foreground(W, true).is_err());
+        state.hand_off("a", W, "Bring Slack to the front to read it".into(), HandOffReason::Foreground);
+        let view = state.decide_foreground(W, true).unwrap().unwrap();
+        assert_eq!(view.state, "released");
+        // It claims the window, then works in front of that app, any of its windows.
+        assert_eq!(state.claim("a").unwrap(), vec![W]);
+        state.admit("click", Some("a"), &foreground(W, "conn-a"), None).await.unwrap();
+        state
+            .admit("bring_to_front", Some("a"), &through(OTHER, "conn-a"), None)
+            .await
+            .unwrap();
+        // Input on the desktop names no app: an app it was allowed will do.
+        state
+            .admit(
+                "click",
+                Some("a"),
+                &json!({"target": {"kind": "desktop"}, "x": 1, "y": 2, "_transport_session_id": "conn-a"}),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // The yes lasts until the agent's turn ends.
+        state.agent_done("task-1");
+        let stop = state
+            .admit("click", Some("a"), &foreground(W, "conn-a"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(stop.reason, StopReason::ForegroundNeedsYes);
+    }
+
+    #[tokio::test]
+    async fn a_no_from_the_person_holds_for_the_turn() {
+        let state = ControlState::new();
+        state.tag_transport("conn-a", "task-1");
+        state.admit("click", Some("a"), &through(W, "conn-a"), None).await.unwrap();
+        state.hand_off("a", W, "Click the video's play button".into(), HandOffReason::Foreground);
+        // Another reason's hand-off isn't a question about the front.
+        state.hand_off("b", OTHER, "Sign in".into(), HandOffReason::SignIn);
+        assert!(state.decide_foreground(OTHER, false).is_err());
+
+        state.decide_foreground(W, false).unwrap();
+        state.claim("a").unwrap();
+        let stop = state
+            .admit("bring_to_front", Some("a"), &through(W, "conn-a"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(stop.reason, StopReason::ForegroundRefused);
+        assert!(stop.into_result(None).content.iter().any(|content| matches!(
+            content,
+            crate::protocol::Content::Text { text, .. } if text.contains("said no")
+        )));
+        // The background stays open to it.
+        state.admit("click", Some("a"), &through(W, "conn-a"), None).await.unwrap();
     }
 }

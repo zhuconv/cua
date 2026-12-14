@@ -28,6 +28,15 @@ this one, follow this one.
   (`irreversible`), or any other step only they should take (`other`), call
   `hand_off` with that `reason` and a `message` that says exactly what to do.
   Then wait as above. Never guess credentials or work around the step.
+- **Stay out of the user's way.** Work in the background: element tokens,
+  `set_value`, `invoke_menu`, background input. Bringing a window to the
+  front, input with `delivery_mode: "foreground"` and input on the desktop
+  move the user's pointer and windows, so the driver refuses them with
+  `foreground_needs_yes` until the user allows it. When only the front will
+  do, call `hand_off` with reason `foreground` and a `message` that says what
+  you want to do there and why, then wait as above. If they allow it, call
+  `claim_control` and try again; if they don't, carry on in the background or
+  stop and tell them.
 - **No virtual displays.** `agent_display` cannot create a display in this
   build: macOS treats one as a real screen and moves the user's Dock, menu bar
   and windows onto it. Work on the window where it is; if it has to stay

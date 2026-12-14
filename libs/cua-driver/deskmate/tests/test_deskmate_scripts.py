@@ -169,12 +169,14 @@ def test_deskmate_rules_name_the_tools_and_codes_the_driver_uses() -> None:
         "pub const ASK_WINDOW: Duration = Duration::from_secs(10);",
         'name: "hand_off".into()',
         'name: "claim_control".into()',
-        '"sign_in", "irreversible", "human_check", "other"',
+        '"sign_in", "irreversible", "human_check", "foreground", "other"',
+        'pub const FOREGROUND_NEEDS_YES: &str = "foreground_needs_yes";',
         'Self::HandedBack => "handed_back"',
     ):
         assert fact in human_control, fact
     for words in ("`user_in_control`", "up to 10 s", "`hand_off`", "`claim_control`", "`handed_back`",
-                  "`sign_in`", "`irreversible`", "`human_check`", "`other`", "`agent_display`", "`update --apply`"):
+                  "`sign_in`", "`irreversible`", "`human_check`", "`other`", "`agent_display`", "`update --apply`",
+                  "`foreground`", "`foreground_needs_yes`", "`delivery_mode: \"foreground\"`"):
         assert words in rules, words
     agent_display = (rust / "platform-macos/src/tools/agent_display.rs").read_text(encoding="utf-8")
     assert 'const ALLOW_ENV: &str = "DESKMATE_DRIVER_AGENT_DISPLAY";' in agent_display

@@ -45,6 +45,8 @@ const METHODS: &[&str] = &[
     "human_take",
     "human_continue",
     "human_release",
+    "human_allow_foreground",
+    "human_deny_foreground",
     "human_watch",
     "human_call",
     "return_window",
@@ -143,6 +145,15 @@ pub(crate) async fn handle(
             Err(why) => DaemonResponse::err(why, DATA),
         }),
         "human_release" => with_window(&args, |window| held(CONTROL.release(window))),
+        // The person's answer to an agent that handed a window off to work in
+        // front of its app (reason `foreground`): yes or no, until its turn ends.
+        method @ ("human_allow_foreground" | "human_deny_foreground") => {
+            let allow = method == "human_allow_foreground";
+            with_window(&args, |window| match CONTROL.decide_foreground(window, allow) {
+                Ok(view) => held(view),
+                Err(why) => DaemonResponse::err(why, DATA),
+            })
+        }
         "human_watch" => with_window(&args, |window| match watch_lease(&args) {
             Ok(lease) => DaemonResponse::ok(json!({
                 "watching": cursor_overlay::watched::hold(window.window_id, lease),

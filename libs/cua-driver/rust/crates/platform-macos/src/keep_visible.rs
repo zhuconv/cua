@@ -13,8 +13,13 @@
 //! never judged fully covered by the person's normal windows (measured
 //! 2026-12-10: behind a full-size window, a window of the same size or inset by
 //! up to 16 pt stayed visible; inset by 24 pt it was covered). When an MCP proxy
-//! asks for it at `session_begin` (`DESKMATE_DRIVER_KEEP_VISIBLE=fill`), the first
-//! read of a window in that session enlarges the window to that area. The
+//! asks for it at `session_begin` (`DESKMATE_DRIVER_KEEP_VISIBLE=fill`), a read of
+//! a window in that session enlarges the window to that area, unless it already
+//! is. A read that couldn't (the window was hidden or on another Space, or its
+//! app was in front) leaves it as it is, and a read [`RETRY_AFTER`] later tries
+//! again: a window hidden at the first read used to stay small for the whole
+//! session once its app brought it out (2026-12-14, Slack, which then stopped
+//! drawing behind the person's windows). The
 //! window goes back to its old frame when the viewer gives it back
 //! ([`give_back`], at the end of the agent's turn) or when the proxy
 //! disconnects ([`forget`]), unless the person moved or resized it in the
@@ -28,6 +33,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
 
 use crate::windows::{self, WindowBounds};
 
@@ -44,12 +50,16 @@ const RETRY_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 
 /// The value of `session_begin`'s `keep_visible` argument that turns this on.
 pub const FILL: &str = "fill";
 
+/// How long after a read that couldn't enlarge a window the next read tries.
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[derive(Default)]
 struct State {
     /// Transport sessions whose MCP proxy asked for this.
     enabled: HashSet<String>,
-    /// Per transport session, the windows its reads already considered.
-    seen: HashMap<String, HashSet<u32>>,
+    /// Per transport session, when its reads last tried to enlarge each window
+    /// that isn't enlarged now.
+    tried: HashMap<String, HashMap<u32, Instant>>,
     /// Windows enlarged for a session, by window id.
     lent: HashMap<u32, Lent>,
     /// Windows still enlarged because their give-back failed, by window id.
@@ -103,7 +113,7 @@ pub fn forget(transport: &str) {
             return;
         };
         state.enabled.remove(transport);
-        state.seen.remove(transport);
+        state.tried.remove(transport);
         take_lent(state, |lent| lent.transport == transport)
     };
     restore_later(lent);
@@ -131,8 +141,8 @@ fn take_lent(state: &mut State, matches: impl Fn(&Lent) -> bool) -> Vec<(u32, Le
     let mut taken = Vec::new();
     for id in ids {
         if let Some(lent) = state.lent.remove(&id) {
-            if let Some(seen) = state.seen.get_mut(&lent.transport) {
-                seen.remove(&id);
+            if let Some(tried) = state.tried.get_mut(&lent.transport) {
+                tried.remove(&id);
             }
             taken.push((id, lent));
         }
@@ -164,8 +174,8 @@ pub fn give_back(pid: i32, window_id: u32) -> Option<&'static str> {
             return None;
         }
         let lent = state.lent.remove(&window_id)?;
-        if let Some(seen) = state.seen.get_mut(&lent.transport) {
-            seen.remove(&window_id);
+        if let Some(tried) = state.tried.get_mut(&lent.transport) {
+            tried.remove(&window_id);
         }
         lent
     };
@@ -211,8 +221,8 @@ pub fn let_go_if_moved(pid: i32, window_id: u32) -> Option<&'static str> {
     };
     if let Some(state) = state().as_mut() {
         if let Some(lent) = state.lent.remove(&window_id) {
-            if let Some(seen) = state.seen.get_mut(&lent.transport) {
-                seen.remove(&window_id);
+            if let Some(tried) = state.tried.get_mut(&lent.transport) {
+                tried.remove(&window_id);
             }
         }
     }
@@ -337,10 +347,11 @@ fn restore(window_id: u32, lent: &Lent) -> &'static str {
     }
 }
 
-/// Before `transport` reads a window: the first time, enlarge it to the usable
-/// area of its display. Reads in sessions that didn't ask, of windows another
-/// session already enlarged, of the app the person has in front, and of windows
-/// off screen or on another Space do nothing.
+/// Before `transport` reads a window: enlarge it to the usable area of its
+/// display, unless it already is. Reads in sessions that didn't ask, of windows
+/// another session already enlarged, of the app the person has in front, and of
+/// windows off screen or on another Space do nothing, and a read
+/// [`RETRY_AFTER`] later tries again.
 pub(crate) fn before_read(transport: &str, pid: i32, window_id: u32) {
     {
         let mut guard = state();
@@ -350,12 +361,7 @@ pub(crate) fn before_read(transport: &str, pid: i32, window_id: u32) {
         if !state.enabled.contains(transport) {
             return;
         }
-        let first = state
-            .seen
-            .entry(transport.to_owned())
-            .or_default()
-            .insert(window_id);
-        if !first || state.lent.contains_key(&window_id) {
+        if state.lent.contains_key(&window_id) {
             return;
         }
         // Still enlarged from a session whose give-back failed: this session holds
@@ -370,14 +376,20 @@ pub(crate) fn before_read(transport: &str, pid: i32, window_id: u32) {
                 return;
             }
         }
+        let now = Instant::now();
+        let tried = state.tried.entry(transport.to_owned()).or_default();
+        if tried
+            .get(&window_id)
+            .is_some_and(|at| now.duration_since(*at) < RETRY_AFTER)
+        {
+            return;
+        }
+        tried.insert(window_id, now);
     }
     // The person is using this app now: its window is seen anyway, and resizing
     // it would move things under their hands. A later read, once they have
     // moved on, tries again.
     if crate::input::skylight::front_process_pid() == Some(pid) {
-        if let Some(seen) = state().as_mut().and_then(|state| state.seen.get_mut(transport)) {
-            seen.remove(&window_id);
-        }
         return;
     }
     let Some(info) = windows::window_info_by_id(window_id) else {
@@ -582,7 +594,7 @@ mod tests {
         assert!(!is_enabled("keep-visible-test-not-enabled"));
         assert!(state()
             .as_ref()
-            .map_or(true, |state| !state.seen.contains_key("keep-visible-test-not-enabled")));
+            .map_or(true, |state| !state.tried.contains_key("keep-visible-test-not-enabled")));
     }
 
     #[test]
@@ -695,5 +707,32 @@ mod tests {
     fn frames_within_two_points_are_the_same() {
         assert!(same_frame(&rect(0.0, 29.0, 1440.0, 903.0), &rect(1.5, 30.0, 1439.0, 904.5)));
         assert!(!same_frame(&rect(0.0, 29.0, 1440.0, 903.0), &rect(0.0, 29.0, 1400.0, 903.0)));
+    }
+
+    #[test]
+    fn a_read_that_could_not_enlarge_a_window_tries_again_a_little_later() {
+        let transport = "keep-visible-test-retry";
+        enable(transport);
+        let tried_at = || {
+            state()
+                .as_ref()
+                .and_then(|state| state.tried.get(transport)?.get(&987_005).copied())
+        };
+        // No such window: nothing moves, but the try is noted.
+        before_read(transport, 7, 987_005);
+        let first = tried_at().expect("the try is noted");
+        before_read(transport, 7, 987_005);
+        assert_eq!(tried_at(), Some(first), "too soon to try again");
+        if let Some(at) = state()
+            .as_mut()
+            .and_then(|state| state.tried.get_mut(transport)?.get_mut(&987_005))
+        {
+            *at -= RETRY_AFTER;
+        }
+        before_read(transport, 7, 987_005);
+        assert!(tried_at().is_some_and(|again| again > first - RETRY_AFTER), "tried again");
+        assert_ne!(tried_at(), Some(first - RETRY_AFTER));
+        forget(transport);
+        assert!(state().as_ref().map_or(true, |state| !state.tried.contains_key(transport)));
     }
 }

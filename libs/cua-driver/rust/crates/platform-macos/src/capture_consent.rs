@@ -748,11 +748,15 @@ mod tests {
             ConsentState::Recorded
         );
 
-        let local = evidence_for(
-            "/Applications/CuaDriverLocal.app/Contents/MacOS/cua-driver-local",
-            Some("driver-daemon"),
-        )
-        .expect("local evidence store");
+        // This fork's source-built product, wherever its installer puts it.
+        let local_executable = format!(
+            "/Users/test/.{}/{}.app/Contents/MacOS/{}",
+            cua_driver_core::local_identity::NAMESPACE,
+            cua_driver_core::local_identity::APP_NAME,
+            cua_driver_core::local_identity::CLI_NAME,
+        );
+        let local = evidence_for(&local_executable, Some("driver-daemon"))
+            .expect("local evidence store");
         assert_eq!(
             consent_state(&file, bundle, id, Some(&local)),
             ConsentState::Missing
