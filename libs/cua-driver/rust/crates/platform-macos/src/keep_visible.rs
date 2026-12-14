@@ -274,7 +274,10 @@ fn retry_pending() {
         for (window_id, pending) in due {
             let on_screen = windows::window_info_by_id(window_id).map(|info| info.is_on_screen);
             let waited = pending.since.elapsed();
-            match retry_outcome(on_screen, waited, || restore(window_id, &pending.lent)) {
+            let settle = || std::thread::sleep(ANIMATE_IN);
+            match retry_outcome(on_screen, waited, settle, || {
+                restore(window_id, &pending.lent)
+            }) {
                 Some(outcome) => {
                     tracing::info!(window_id, outcome, "keep_visible: window given back late");
                 }
@@ -290,9 +293,12 @@ fn retry_pending() {
 
 /// What became of a window whose give-back failed, looked at again: `None` to
 /// wait on. `on_screen` is `None` once it closed; a hidden window isn't tried.
+/// A window that shows may have just come back: `settle` waits out its
+/// animation before `restore` compares its frame and moves it.
 fn retry_outcome(
     on_screen: Option<bool>,
     waited: std::time::Duration,
+    settle: impl FnOnce(),
     restore: impl FnOnce() -> &'static str,
 ) -> Option<&'static str> {
     let waited_long = waited >= RETRY_FOR;
@@ -300,12 +306,21 @@ fn retry_outcome(
         None => Some("closed"),
         Some(false) if waited_long => Some("given up: hidden too long"),
         Some(false) => None,
-        Some(true) => match restore() {
-            RESTORE_FAILED if !waited_long => None,
-            outcome => Some(outcome),
-        },
+        Some(true) => {
+            settle();
+            match restore() {
+                RESTORE_FAILED if !waited_long => None,
+                outcome => Some(outcome),
+            }
+        }
     }
 }
+
+/// How long a window that shows again gets before its frame is compared. It
+/// animates in over about a quarter of a second, its frame a few points off
+/// the one it settles at; compared then, it would look moved by the person and
+/// stay enlarged.
+const ANIMATE_IN: std::time::Duration = std::time::Duration::from_millis(600);
 
 /// Put one window back where it was, unless the person moved or resized it since.
 fn restore(window_id: u32, lent: &Lent) -> &'static str {
@@ -609,20 +624,48 @@ mod tests {
     #[test]
     fn a_window_whose_give_back_failed_goes_back_once_it_shows_again() {
         use std::time::Duration;
+        fn no_wait() {
+            panic!("a hidden or closed window isn't waited for");
+        }
         let never = || -> &'static str { panic!("a hidden or closed window isn't moved") };
-        assert_eq!(retry_outcome(None, Duration::ZERO, never), Some("closed"));
-        assert_eq!(retry_outcome(Some(false), Duration::from_secs(60), never), None);
         assert_eq!(
-            retry_outcome(Some(false), RETRY_FOR, never),
+            retry_outcome(None, Duration::ZERO, no_wait, never),
+            Some("closed")
+        );
+        assert_eq!(
+            retry_outcome(Some(false), Duration::from_secs(60), no_wait, never),
+            None
+        );
+        assert_eq!(
+            retry_outcome(Some(false), RETRY_FOR, no_wait, never),
             Some("given up: hidden too long")
         );
-        assert_eq!(retry_outcome(Some(true), Duration::from_secs(5), || "restored"), Some("restored"));
+        let shown =
+            |waited, outcome: &'static str| retry_outcome(Some(true), waited, || {}, || outcome);
+        let soon = Duration::from_secs(5);
+        assert_eq!(shown(soon, "restored"), Some("restored"));
         assert_eq!(
-            retry_outcome(Some(true), Duration::from_secs(5), || "left where the person put it"),
+            shown(soon, "left where the person put it"),
             Some("left where the person put it")
         );
-        assert_eq!(retry_outcome(Some(true), Duration::from_secs(5), || RESTORE_FAILED), None);
-        assert_eq!(retry_outcome(Some(true), RETRY_FOR, || RESTORE_FAILED), Some(RESTORE_FAILED));
+        assert_eq!(shown(soon, RESTORE_FAILED), None);
+        assert_eq!(shown(RETRY_FOR, RESTORE_FAILED), Some(RESTORE_FAILED));
+    }
+
+    #[test]
+    fn a_window_that_shows_again_is_compared_only_once_it_has_settled() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        let outcome = retry_outcome(
+            Some(true),
+            std::time::Duration::from_secs(5),
+            || steps.borrow_mut().push("settle"),
+            || {
+                steps.borrow_mut().push("restore");
+                "restored"
+            },
+        );
+        assert_eq!(outcome, Some("restored"));
+        assert_eq!(*steps.borrow(), ["settle", "restore"]);
     }
 
     #[test]
