@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 #
-# Remove Deskmate Driver, and nothing else: its daemons and LaunchAgent,
-# /Applications/DeskmateDriver.app, the ~/.local/bin/deskmate-driver link,
+# Remove the driver install.sh installed, and nothing else: its daemons and
+# LaunchAgent, ~/.deskmate-driver/Deskmate.app, the ~/.local/bin/deskmate link,
 # ~/.deskmate-driver's install files, ~/Library/Caches/deskmate-driver, agent
-# skill links named deskmate-driver that point into this install, and Claude
-# MCP entries that run it. Cua Driver Local and the released Cua Driver keep
-# their own names and paths, so this cannot reach them.
+# skill links named deskmate that point into this install, and Claude MCP
+# entries that run it. The Deskmate app (/Applications/Deskmate.app), Cua
+# Driver Local and the released Cua Driver have their own paths, so this
+# cannot reach them.
 #
-# It runs upstream's ../scripts/uninstall-local.sh with Deskmate Driver's
-# names put in at run time (see _rebrand.sh).
+# It runs upstream's ../scripts/uninstall-local.sh with this fork's names put
+# in at run time (see _rebrand.sh).
 set -euo pipefail
 
 usage() {
@@ -19,7 +20,7 @@ Usage: $0 [--force] [--reset-permissions] [--validate-only] [--bin-dir <path>]
   --reset-permissions  also revoke the app's Accessibility, Screen Recording
                        and Automation grants
   --validate-only      print the paths it would remove, and remove nothing
-  --bin-dir <path>     where install.sh put the deskmate-driver link, if it
+  --bin-dir <path>     where install.sh put the deskmate link, if it
                        was given --bin-dir
 EOF
 }

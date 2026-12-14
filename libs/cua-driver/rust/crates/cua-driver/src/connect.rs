@@ -23,7 +23,7 @@ pub const SERVER_NAME: &str = "cua-driver";
 pub const LEGACY_CLAUDE_NAME: &str = "cua-computer-use";
 
 /// The name this driver registers and looks for: [`SERVER_NAME`], or the
-/// source-built product's own (Deskmate Driver in this fork), so the agents it
+/// source-built product's own (Deskmate in this fork), so the agents it
 /// connects get the tool names its skill uses. [`SERVER_NAME`] stays the name
 /// Cua Spaces' Set up writes, which `--replace` relies on.
 pub fn server_name() -> &'static str {
@@ -829,8 +829,8 @@ mod tests {
 
     #[test]
     fn the_source_build_registers_and_looks_for_its_own_server_name() {
-        assert_eq!(server_name_for(true), "deskmate-driver");
-        assert_eq!(known_names_for(true), ["deskmate-driver"]);
+        assert_eq!(server_name_for(true), "deskmate");
+        assert_eq!(known_names_for(true), ["deskmate"]);
         assert_eq!(server_name_for(false), SERVER_NAME);
         assert_eq!(known_names_for(false), [SERVER_NAME, LEGACY_CLAUDE_NAME]);
         // The release build, which these tests run as, keeps upstream's name.

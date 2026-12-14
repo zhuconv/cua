@@ -3,7 +3,7 @@
 //! What the source-built product prints names it.
 //!
 //! Upstream's CLI text says "Cua Driver" and `cua-driver` in a few hundred
-//! places. For the source-built product (Deskmate Driver in this fork) this
+//! places. For the source-built product (Deskmate in this fork) this
 //! crate's print macros, defined in main.rs, pass each line through [`text`],
 //! which puts the product's own name and command in their place. It does so
 //! only while a command runs whose output a person reads: tool calls, MCP, the
@@ -109,19 +109,19 @@ mod tests {
         for (before, after) in [
             (
                 "Opening Cua Driver to set up its permissions.",
-                "Opening Deskmate Driver to set up its permissions.",
+                "Opening Deskmate to set up its permissions.",
             ),
             (
                 "Cua Driver sends content-free product telemetry by default. Run `cua-driver telemetry disable` to stop it; `cua-driver telemetry status` shows the current setting.",
-                "Deskmate Driver sends content-free product telemetry by default. Run `deskmate-driver telemetry disable` to stop it; `deskmate-driver telemetry status` shows the current setting.",
+                "Deskmate sends content-free product telemetry by default. Run `deskmate telemetry disable` to stop it; `deskmate telemetry status` shows the current setting.",
             ),
             (
                 "Cua Driver Local's daemon; run cua-driver stop, then cua-driver.",
-                "Deskmate Driver's daemon; run deskmate-driver stop, then deskmate-driver.",
+                "Deskmate's daemon; run deskmate stop, then deskmate.",
             ),
-            ("[cua-driver] All set.", "[deskmate-driver] All set."),
-            ("Use /skill:cua-driver", "Use /skill:deskmate-driver"),
-            ("cua-driver cua-driver", "deskmate-driver deskmate-driver"),
+            ("[cua-driver] All set.", "[deskmate] All set."),
+            ("Use /skill:cua-driver", "Use /skill:deskmate"),
+            ("cua-driver cua-driver", "deskmate deskmate"),
         ] {
             assert_eq!(rename(before), after);
         }
@@ -161,7 +161,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn the_permission_guide_named_for_the_app_says_deskmate_driver() {
+    fn the_permission_guide_named_for_the_app_says_deskmate() {
         use platform_macos::permissions::guide::{self, GuideStep};
         let mut texts = vec![
             guide::WINDOW_TITLE,
@@ -184,7 +184,7 @@ mod tests {
         }
         assert_eq!(
             guide::for_app(guide::WINDOW_TITLE, DISPLAY_NAME),
-            "Set up Deskmate Driver"
+            "Set up Deskmate"
         );
     }
 }

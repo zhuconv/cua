@@ -1,15 +1,16 @@
-# Deskmate Driver
+# Deskmate
 
-This skill is upstream's cua-driver skill, installed with Deskmate Driver: the
-build of the driver that the Deskmate app runs. Where the other files disagree
-with this one, follow this one.
+This skill is upstream's cua-driver skill, installed with Deskmate: the build
+of the driver that the Deskmate app runs. Where the other files disagree with
+this one, follow this one.
 
-- **Names.** The CLI and MCP server are `deskmate-driver`, the app is
-  `/Applications/DeskmateDriver.app` (bundle id
-  `io.github.zhuconv.deskmate.driver`), and macOS shows it as "Deskmate
-  Driver". Where the other files or the driver's own messages say
-  `cua-driver`, `CuaDriver.app`, `com.trycua.driver` or "Cua Driver", they
-  mean this.
+- **Names.** The CLI and MCP server are `deskmate`, the app is
+  `~/.deskmate-driver/Deskmate.app` (bundle id
+  `io.github.zhuconv.deskmate.driver`), and macOS lists it as "Deskmate".
+  Where the other files or the driver's own messages say `cua-driver`,
+  `CuaDriver.app`, `com.trycua.driver` or "Cua Driver", they mean this.
+  `/Applications/Deskmate.app` is the Deskmate app the user works in, not
+  the driver.
 - **Windows you read get bigger.** In a Deskmate task, the first time you read
   a window the driver enlarges it to fill its display below the menu bar, so
   its app keeps drawing behind the user's windows, and puts it back when your
@@ -32,6 +33,6 @@ with this one, follow this one.
   and windows onto it. Work on the window where it is; if it has to stay
   uncovered, ask the user.
 - **Don't update or reinstall the driver.** The install and update text in
-  README.md and RUNTIME.md is about upstream's official releases. Deskmate
-  Driver is built from source, so never run `update --apply` or an installer
+  README.md and RUNTIME.md is about upstream's official releases. Deskmate's
+  driver is built from source, so never run `update --apply` or an installer
   for it. If it looks broken or out of date, tell the user.

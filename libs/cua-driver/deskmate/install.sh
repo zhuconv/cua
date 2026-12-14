@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 #
-# Build Deskmate Driver from this checkout and install it (macOS):
-#   /Applications/DeskmateDriver.app       bundle id io.github.zhuconv.deskmate.driver
-#   ~/.local/bin/deskmate-driver           the CLI, a link into the app
-#   ~/.deskmate-driver/packages/current/   with the skill pack, Skills/deskmate-driver
+# Build the driver the Deskmate app runs from this checkout and install it
+# (macOS). People and agents know it as Deskmate:
+#   ~/.deskmate-driver/Deskmate.app        System Settings lists it as Deskmate;
+#                                          bundle id io.github.zhuconv.deskmate.driver
+#   ~/.local/bin/deskmate                  the CLI, a link into the app
+#   ~/.deskmate-driver/packages/current/   with the skill pack, Skills/deskmate
 #   ~/Library/Caches/deskmate-driver/      the daemon's socket
+# /Applications/Deskmate.app is the Deskmate app itself; this never touches it.
 #
 # It runs upstream's source installer (../scripts/_install-local-rust.sh,
-# which installs Cua Driver Local) with Deskmate Driver's names put in at run
-# time (see _rebrand.sh), so upstream's scripts stay untouched. It replaces
-# only an earlier Deskmate Driver install and stops only its daemons.
+# which installs Cua Driver Local) with this fork's names put in at run time
+# (see _rebrand.sh), so upstream's scripts stay untouched. It replaces only an
+# earlier install of this driver and stops only its daemons.
 set -euo pipefail
 
 usage() {
@@ -21,7 +24,7 @@ Usage: $0 [--release] [--require-stable-signing] [--autostart] [--bin-dir <path>
                             local identity, so permission grants survive rebuilds
   --autostart               also start the daemon at login (LaunchAgent
                             io.github.zhuconv.deskmate-driver)
-  --bin-dir <path>          put the deskmate-driver link there, not ~/.local/bin
+  --bin-dir <path>          put the deskmate link there, not ~/.local/bin
 
 Usual: $0 --release --require-stable-signing
 EOF
@@ -51,8 +54,8 @@ export DESKMATE_GENERATED
     "$DESKMATE_UPSTREAM_SCRIPTS/_install-local-rust.sh" "$@"
 
 echo ""
-echo "Deskmate Driver"
+echo "Deskmate's driver"
 echo "  app:    $DESKMATE_APP ($DESKMATE_BUNDLE_ID)"
-echo "  skill:  $HOME/.$DESKMATE_CLI/packages/current/Skills/$DESKMATE_CLI"
-echo "  socket: $HOME/Library/Caches/$DESKMATE_CLI/$DESKMATE_CLI.sock"
+echo "  skill:  $HOME/.$DESKMATE_NAMESPACE/packages/current/Skills/$DESKMATE_CLI"
+echo "  socket: $HOME/Library/Caches/$DESKMATE_NAMESPACE/$DESKMATE_NAMESPACE.sock"
 echo "Link the skill into your agents' skills folders with: $DESKMATE_CLI skills install"

@@ -88,8 +88,18 @@ pub fn app_name() -> &'static str {
     }
 }
 
+/// The installed app. Upstream's builds live in `/Applications`; the
+/// source-built product lives in its hidden folder in the person's home
+/// ([`local_identity::app_bundle_in`]), never at `/Applications/Deskmate.app`,
+/// which is the Deskmate app itself.
 #[cfg(target_os = "macos")]
 pub fn app_bundle_path() -> String {
+    if is_local_installation() {
+        let home = crate::env_vars::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+        return local_identity::app_bundle_in(&home).display().to_string();
+    }
     format!("/Applications/{}.app", app_name())
 }
 
@@ -137,18 +147,16 @@ mod tests {
     #[test]
     fn local_identity_requires_the_explicit_local_product_name() {
         assert!(path_is_local(Path::new(
-            "/Applications/DeskmateDriver.app/Contents/MacOS/deskmate-driver"
+            "/Users/me/.deskmate-driver/Deskmate.app/Contents/MacOS/deskmate"
         )));
+        assert!(path_is_local(Path::new("/dev/.deskmate-driver/deskmate.exe")));
         assert!(path_is_local(Path::new(
-            "/dev/.deskmate-driver/deskmate-driver.exe"
-        )));
-        assert!(path_is_local(Path::new(
-            "/Users/me/.deskmate-driver/packages/current/DeskmateDriver.app/Contents/MacOS/other"
+            "/Users/me/.deskmate-driver/packages/current/Deskmate.app/Contents/MacOS/other"
         )));
         assert!(!path_is_local(Path::new(
             "/Applications/CuaDriver.app/Contents/MacOS/cua-driver"
         )));
-        assert!(!path_is_local(Path::new("/tmp/deskmate-driver-test")));
+        assert!(!path_is_local(Path::new("/tmp/deskmate-test")));
         // Upstream's own source build is another product, not this one.
         assert!(!path_is_local(Path::new(
             "/Applications/CuaDriverLocal.app/Contents/MacOS/cua-driver-local"
@@ -157,9 +165,9 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn the_local_product_is_deskmate_driver() {
-        assert_eq!(LOCAL_CLI_NAME, "deskmate-driver");
-        assert_eq!(LOCAL_APP_NAME, "DeskmateDriver");
+    fn the_local_product_is_deskmate() {
+        assert_eq!(LOCAL_CLI_NAME, "deskmate");
+        assert_eq!(LOCAL_APP_NAME, "Deskmate");
         assert_eq!(LOCAL_BUNDLE_ID, "io.github.zhuconv.deskmate.driver");
         assert_eq!(LOCAL_NAMESPACE, "deskmate-driver");
     }

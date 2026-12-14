@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! The built driver, run under its source-built product's name (a hard link
-//! named `deskmate-driver`), prints Deskmate Driver and its command where
+//! named `deskmate`), prints Deskmate and its command where
 //! upstream's build prints Cua Driver and `cua-driver`. Only commands that
 //! print and exit run here, with a temporary home and telemetry off.
 
@@ -10,8 +10,8 @@ use std::process::Command;
 
 /// A hard link, not a copy: macOS kills a copied ad-hoc-signed binary, and a
 /// link keeps the name the driver reads its identity from.
-fn as_deskmate_driver(dir: &Path) -> PathBuf {
-    let link = dir.join("deskmate-driver");
+fn as_deskmate(dir: &Path) -> PathBuf {
+    let link = dir.join("deskmate");
     std::fs::hard_link(env!("CARGO_BIN_EXE_cua-driver"), &link).expect("link the driver");
     link
 }
@@ -48,23 +48,23 @@ fn each_build_prints_its_own_name_and_command() {
     assert!(!help.contains("Deskmate"), "{help}");
 
     // Run under the source-built product's name, it prints that name.
-    let driver = as_deskmate_driver(home.path());
+    let driver = as_deskmate(home.path());
 
     assert_eq!(
         run(&driver, home.path(), &["--version"]),
-        format!("deskmate-driver {version}\n")
+        format!("deskmate {version}\n")
     );
 
     let help = run(&driver, home.path(), &["--help"]);
     assert!(
-        help.contains("Usage: deskmate-driver [SUBCOMMAND]"),
+        help.contains("Usage: deskmate [SUBCOMMAND]"),
         "{help}"
     );
     assert!(
-        help.contains("deskmate-driver permissions status   Show whether Deskmate Driver can"),
+        help.contains("deskmate permissions status   Show whether Deskmate can"),
         "{help}"
     );
-    assert!(help.contains("If Deskmate Driver isn't running"), "{help}");
+    assert!(help.contains("If Deskmate isn't running"), "{help}");
     assert!(!help.contains("Cua Driver"), "{help}");
     assert!(!help.contains("cua-driver "), "{help}");
 
@@ -76,7 +76,7 @@ fn each_build_prints_its_own_name_and_command() {
     assert_eq!(
         codex,
         format!(
-            "codex mcp add deskmate-driver -- {} mcp\n",
+            "codex mcp add deskmate -- {} mcp\n",
             driver.display()
         )
     );

@@ -22,7 +22,7 @@
 //! never initialize the platform tool registry.
 
 // What this crate prints passes through `brand::text`, so the source-built
-// product (Deskmate Driver in this fork) names itself; see brand.rs. Defined
+// product (Deskmate in this fork) names itself; see brand.rs. Defined
 // before the modules so they all use these in place of std's.
 macro_rules! println {
     () => { ::std::println!() };

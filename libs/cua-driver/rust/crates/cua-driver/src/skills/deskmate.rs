@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MIT
 
-//! Skill pack of the source-built product, Deskmate Driver.
+//! Skill pack of the source-built product, Deskmate.
 //!
 //! `libs/cua-driver/deskmate/install.sh` generates the pack from upstream's
 //! `Skills/cua-driver`, renamed for this product and with Deskmate's rules in
 //! `DESKMATE.md`, and stages it in the installed package at
-//! `<package home>/packages/current/Skills/deskmate-driver`, so it follows
+//! `<package home>/packages/current/Skills/deskmate`, so it follows
 //! every reinstall. Upstream's verbs would instead download or unpack
 //! upstream's pack under the name `cua-driver`, which names another CLI and
 //! lacks those rules. Here `skills` and the skill step of `connect` and
 //! `mcp-config --client` only link the staged pack into the agents' skills
-//! folders, as `deskmate-driver`. Nothing is downloaded, and a link or folder
+//! folders, as `deskmate`. Nothing is downloaded, and a link or folder
 //! already there is kept, except a link whose target is gone.
 
 use std::path::{Path, PathBuf};
@@ -72,7 +72,7 @@ fn require_installed_pack() -> Result<PathBuf> {
     Ok(pack)
 }
 
-/// Links `pack` into one agent's skills folder `parent` as `deskmate-driver`,
+/// Links `pack` into one agent's skills folder `parent` as `deskmate`,
 /// creating `parent` only when the agent's `install_marker` folder exists.
 fn link(parent: &Path, install_marker: Option<&Path>, pack: &Path) -> Result<LinkStatus> {
     if !ensure_skills_parent(parent, install_marker)? {
@@ -129,7 +129,7 @@ fn link_everywhere(flags: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Removes the agents' `deskmate-driver` links. The pack stays: it belongs
+/// Removes the agents' `deskmate` links. The pack stays: it belongs
 /// to the installed package.
 fn unlink_everywhere() -> Result<()> {
     let mut removed_any = false;
@@ -286,16 +286,16 @@ mod tests {
     fn staged_pack(root: &Path) -> PathBuf {
         let pack = pack_in(&root.join(".deskmate-driver"));
         std::fs::create_dir_all(&pack).unwrap();
-        std::fs::write(pack.join("SKILL.md"), "---\nname: deskmate-driver\n---\n").unwrap();
+        std::fs::write(pack.join("SKILL.md"), "---\nname: deskmate\n---\n").unwrap();
         pack
     }
 
     #[test]
     fn the_pack_is_named_for_the_product_and_staged_in_the_current_package() {
-        assert_eq!(PACK_NAME, "deskmate-driver");
+        assert_eq!(PACK_NAME, "deskmate");
         assert_eq!(
             pack_in(Path::new("/h/.deskmate-driver")),
-            Path::new("/h/.deskmate-driver/packages/current/Skills/deskmate-driver")
+            Path::new("/h/.deskmate-driver/packages/current/Skills/deskmate")
         );
         let home = tempdir().unwrap();
         let mut env = crate::env_vars::Overrides::new();
@@ -323,7 +323,7 @@ mod tests {
             LinkStatus::Created
         );
         assert_eq!(
-            std::fs::read_link(parent.join("deskmate-driver")).unwrap(),
+            std::fs::read_link(parent.join("deskmate")).unwrap(),
             pack
         );
         assert!(!parent.join("cua-driver").exists());
@@ -339,28 +339,28 @@ mod tests {
         let pack = staged_pack(root.path());
 
         let kept = root.path().join("kept/skills");
-        std::fs::create_dir_all(kept.join("deskmate-driver")).unwrap();
+        std::fs::create_dir_all(kept.join("deskmate")).unwrap();
         assert_eq!(link(&kept, None, &pack).unwrap(), LinkStatus::Existing);
-        assert!(std::fs::read_link(kept.join("deskmate-driver")).is_err());
+        assert!(std::fs::read_link(kept.join("deskmate")).is_err());
 
         let elsewhere = root.path().join("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
         let live = root.path().join("live/skills");
         std::fs::create_dir_all(&live).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, live.join("deskmate-driver")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, live.join("deskmate")).unwrap();
         assert_eq!(link(&live, None, &pack).unwrap(), LinkStatus::Existing);
         assert_eq!(
-            std::fs::read_link(live.join("deskmate-driver")).unwrap(),
+            std::fs::read_link(live.join("deskmate")).unwrap(),
             elsewhere
         );
 
         let dangling = root.path().join("dangling/skills");
         std::fs::create_dir_all(&dangling).unwrap();
-        std::os::unix::fs::symlink(root.path().join("gone"), dangling.join("deskmate-driver"))
+        std::os::unix::fs::symlink(root.path().join("gone"), dangling.join("deskmate"))
             .unwrap();
         assert_eq!(link(&dangling, None, &pack).unwrap(), LinkStatus::Created);
         assert_eq!(
-            std::fs::read_link(dangling.join("deskmate-driver")).unwrap(),
+            std::fs::read_link(dangling.join("deskmate")).unwrap(),
             pack
         );
     }
@@ -380,7 +380,7 @@ mod tests {
 
     #[test]
     fn client_lines_name_this_product() {
-        let at = PathBuf::from("/h/.claude/skills/deskmate-driver");
+        let at = PathBuf::from("/h/.claude/skills/deskmate");
         let created = client_skills_line(
             "claude",
             Ok(ClientSkills::Installed(vec![(
@@ -390,8 +390,8 @@ mod tests {
             )])),
         )
         .unwrap();
-        assert!(created.starts_with("deskmate-driver: linked the skill pack for Claude Code"));
-        assert!(created.contains("`deskmate-driver skills uninstall`"));
+        assert!(created.starts_with("deskmate: linked the skill pack for Claude Code"));
+        assert!(created.contains("`deskmate skills uninstall`"));
         assert!(!created.contains("cua-driver"));
         let existing = client_skills_line(
             "claude",
@@ -404,6 +404,6 @@ mod tests {
             None
         );
         let failed = client_skills_line("codex", Err(anyhow!("no pack"))).unwrap();
-        assert!(failed.contains("`deskmate-driver skills install`"));
+        assert!(failed.contains("`deskmate skills install`"));
     }
 }

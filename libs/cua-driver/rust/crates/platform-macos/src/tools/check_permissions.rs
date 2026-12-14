@@ -671,12 +671,12 @@ mod tests {
         );
         assert_eq!(
             driver_bundle_id_for_executable(
-                "/Applications/DeskmateDriver.app/Contents/MacOS/deskmate-driver"
+                "/Users/test/.deskmate-driver/Deskmate.app/Contents/MacOS/deskmate"
             ),
             Some("io.github.zhuconv.deskmate.driver")
         );
         assert_eq!(
-            driver_bundle_id_for_executable("/Users/test/.local/bin/deskmate-driver"),
+            driver_bundle_id_for_executable("/Users/test/.local/bin/deskmate"),
             None
         );
         // Upstream's own source build is not this fork's local product.
@@ -694,7 +694,7 @@ mod tests {
             std::env::temp_dir().join(format!("cua-direct-capture-test-{}", uuid::Uuid::new_v4()));
         let release = release_evidence_store(&home);
         let local = direct_capture_evidence_store_for_identity(
-            "/Applications/DeskmateDriver.app/Contents/MacOS/deskmate-driver",
+            "/Users/test/.deskmate-driver/Deskmate.app/Contents/MacOS/deskmate",
             &home,
             Some("driver-daemon"),
         )

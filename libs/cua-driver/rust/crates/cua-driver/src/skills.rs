@@ -77,7 +77,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The source-built product (Deskmate Driver in this fork) links the pack its
+/// The source-built product (Deskmate in this fork) links the pack its
 /// installer generated instead of fetching or unpacking upstream's.
 mod deskmate;
 
