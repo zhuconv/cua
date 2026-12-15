@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.76.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.3...cua-driver-rs-v0.76.4) (2026-12-15)
+
+
+### Bug Fixes
+
+* **cua-driver:** retry a missed lookup sooner before the fixed poll cadence ([#9649](https://github.com/trycua/cua/issues/9649)) ([f13e2ce](https://github.com/trycua/cua/commit/f13e2ceb93fee7db7e36971f7eaac1137d8e29bb)), closes [#9646](https://github.com/trycua/cua/issues/9646)
+
+## [0.76.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.2...cua-driver-rs-v0.76.3) (2026-12-15)
+
+
+### Bug Fixes
+
+* **cua-driver:** send keys for an Open panel's fields to the process that draws it ([#9607](https://github.com/trycua/cua/issues/9607)) ([9362c94](https://github.com/trycua/cua/commit/9362c941432dd921ff8999d3e2ae4cc2a15c5b06))
+
+## [0.76.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.1...cua-driver-rs-v0.76.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **cua-driver:** send keys for an Open or Save sheet to the service that draws it ([#9631](https://github.com/trycua/cua/issues/9631)) ([659d68a](https://github.com/trycua/cua/commit/659d68a99da4788c714a5e532cc0f2b91fa03f2f))
+
+## [0.76.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.0...cua-driver-rs-v0.76.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **cua-driver:** launch_app starts apps from an SDK host that is not the cua-driver executable ([#9623](https://github.com/trycua/cua/issues/9623)) ([305f977](https://github.com/trycua/cua/commit/305f97741bd91ecf21deb7b3a9986710bf42c5f4)), closes [#9614](https://github.com/trycua/cua/issues/9614)
+* **cua-driver:** set IsEnabled on Linux even when the status has no ScreenReaderEnabled property ([#9624](https://github.com/trycua/cua/issues/9624)) ([bac0d71](https://github.com/trycua/cua/commit/bac0d71efae44f92a06211c9e1b9dc19f9d7df6c)), closes [#9617](https://github.com/trycua/cua/issues/9617)
+* **cua-driver:** the KWin harness passes keep-groups only to Podman ([#9626](https://github.com/trycua/cua/issues/9626)) ([7f0bde4](https://github.com/trycua/cua/commit/7f0bde49b3bcacd9a46021dce5c9975e2c443f84)), closes [#9555](https://github.com/trycua/cua/issues/9555)
+
 ## [0.76.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.75.4...cua-driver-rs-v0.76.0) (2026-12-14)
 
 
