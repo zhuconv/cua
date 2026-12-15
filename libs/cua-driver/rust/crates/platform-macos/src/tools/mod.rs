@@ -584,6 +584,21 @@ async fn decide_background_window_action(
             )));
         }
     };
+    // A window its app closed reads like one on another Space; say which.
+    let decision = match decision {
+        BackgroundInputDecision::Refuse(refusal)
+            if refusal.code
+                == cua_driver_core::background_input::refusal_codes::OFF_SPACE_OR_AX_UNRESOLVED =>
+        {
+            let app_hidden = facts.app_hidden;
+            let closed =
+                tokio::task::spawn_blocking(move || window_closed_by_app(window_id, app_hidden))
+                    .await
+                    .unwrap_or(false);
+            with_closed_window_note(BackgroundInputDecision::Refuse(refusal), window_id, closed)
+        }
+        decision => decision,
+    };
     let under_lock = locked_input && facts.screen_locked;
     match decision {
         BackgroundInputDecision::Execute { .. } => Ok(under_lock),
@@ -814,6 +829,63 @@ fn own_popup_refusal(
 }
 
 #[cfg(test)]
+mod closed_window_refusal_tests {
+    use super::{with_closed_window_note, WINDOW_CLOSED};
+    use cua_driver_core::background_input::{
+        refusal_codes, BackgroundInputDecision, BackgroundRefusal,
+    };
+
+    fn refused(code: &'static str) -> BackgroundInputDecision {
+        BackgroundInputDecision::Refuse(BackgroundRefusal {
+            code,
+            reason: "off Space".into(),
+            advice: Some("foreground"),
+        })
+    }
+
+    /// A window its app closed is refused as closed, with no advice to take
+    /// the front: the person opens it, and the work stays in the background.
+    #[test]
+    fn a_closed_window_is_refused_as_closed_without_foreground_advice() {
+        match with_closed_window_note(
+            refused(refusal_codes::OFF_SPACE_OR_AX_UNRESOLVED),
+            7941,
+            true,
+        ) {
+            BackgroundInputDecision::Refuse(refusal) => {
+                assert_eq!(refusal.code, WINDOW_CLOSED);
+                assert_eq!(refusal.advice, None);
+                assert!(refusal.reason.contains("window 7941"));
+                assert!(refusal.reason.contains("Ask the person to open the window"));
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// Another Space, an unresolved tree, or any other refusal keeps its own
+    /// code and advice.
+    #[test]
+    fn other_refusals_are_left_as_they_are() {
+        for (decision, closed) in [
+            (refused(refusal_codes::OFF_SPACE_OR_AX_UNRESOLVED), false),
+            (refused(refusal_codes::MINIMIZED_OR_HIDDEN), true),
+        ] {
+            let code = match &decision {
+                BackgroundInputDecision::Refuse(refusal) => refusal.code,
+                _ => unreachable!(),
+            };
+            match with_closed_window_note(decision, 7941, closed) {
+                BackgroundInputDecision::Refuse(refusal) => {
+                    assert_eq!(refusal.code, code);
+                    assert_eq!(refusal.advice, Some("foreground"));
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod own_popup_refusal_tests {
     use super::own_popup_refusal;
 
@@ -874,6 +946,69 @@ mod own_popup_refusal_tests {
 /// Refusal code when the addressed window cannot be confirmed as the app's
 /// key window: no key is sent, none could be proven to reach it.
 pub(crate) const WINDOW_NOT_KEY: &str = "window_not_key";
+
+/// Refusal code for a window its app has closed without destroying it
+/// ([`window_closed_by_app`]).
+pub(crate) const WINDOW_CLOSED: &str = "window_closed";
+
+/// The window still exists for WindowServer and is on the current Space, but
+/// it is off screen while its app is not hidden: the app closed it without
+/// destroying it, as Slack does when its close button is clicked. Such a
+/// window has no accessibility tree. `false` when either fact is unproven.
+pub(crate) fn window_closed_by_app(window_id: u32, app_hidden: Option<bool>) -> bool {
+    app_hidden == Some(false)
+        && crate::windows::window_space_view_by_id(window_id)
+            .is_some_and(|view| view.on_current_space == Some(true) && !view.is_on_screen)
+}
+
+/// `NSRunningApplication.isHidden` for `pid`; `None` when no such app runs.
+pub(crate) fn app_is_hidden(pid: i32) -> Option<bool> {
+    unsafe {
+        objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            .map(|app| app.isHidden())
+    }
+}
+
+/// What a closed window means and what to do instead of taking the front.
+pub(crate) fn closed_window_reason(window_id: u32) -> String {
+    format!(
+        "window_closed: window {window_id} still exists, but its app has taken it off \
+         screen (closed without quitting, as Slack does when its close button is \
+         clicked). A closed window has no accessibility tree, so it can be neither read \
+         nor reached in the background, and there is no verified way to reopen it behind \
+         the person's window: launch_app's reopen did not bring a closed Electron window \
+         back, and Slack reopens its window with show(), which brings it to the front. \
+         Ask the person to open the window (click the app in the Dock) and go back to \
+         what they were doing, then snapshot it again; work in front only if they choose \
+         that instead"
+    )
+}
+
+/// An `off_space_or_ax_unresolved` refusal of a window its app closed becomes
+/// a `window_closed` refusal that says so, with no foreground advice: going to
+/// the front would raise the app the person closed, while one click from them
+/// reopens the window and keeps the rest of the work in the background.
+fn with_closed_window_note(
+    decision: cua_driver_core::background_input::BackgroundInputDecision,
+    window_id: u32,
+    closed: bool,
+) -> cua_driver_core::background_input::BackgroundInputDecision {
+    use cua_driver_core::background_input::{
+        refusal_codes, BackgroundInputDecision, BackgroundRefusal,
+    };
+    match decision {
+        BackgroundInputDecision::Refuse(refusal)
+            if closed && refusal.code == refusal_codes::OFF_SPACE_OR_AX_UNRESOLVED =>
+        {
+            BackgroundInputDecision::Refuse(BackgroundRefusal {
+                code: WINDOW_CLOSED,
+                reason: closed_window_reason(window_id),
+                advice: None,
+            })
+        }
+        decision => decision,
+    }
+}
 
 /// Acquire the per-PID mutation coordinator, gather fresh exact-target facts,
 /// and ask the pure core for one background decision. `element_ptr` must stay

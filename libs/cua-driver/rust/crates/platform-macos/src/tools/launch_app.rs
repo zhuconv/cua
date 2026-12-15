@@ -489,6 +489,13 @@ impl Tool for LaunchAppTool {
                     summary.push_str(&format!(
                         "\n→ Call get_window_state(pid: {pid}, window_id) to inspect."
                     ));
+                    if !window_ready(&windows) {
+                        summary.push_str(
+                            "\nNone of these windows is on screen: the app kept them closed \
+                             after the reopen, so nothing can read them. Ask the person to \
+                             open the window, then snapshot it.",
+                        );
+                    }
                 }
 
                 let windows_json: Vec<Value> = windows
@@ -501,7 +508,7 @@ impl Tool for LaunchAppTool {
                     "bundle_id": bid,
                     "name": app_name,
                     "windows": windows_json,
-                    "launch_state": launch_state(true, true, !windows.is_empty()),
+                    "launch_state": launch_state(true, true, window_ready(&windows)),
                 });
                 // Only emit `self_activation_suppressed` when the
                 // belt-and-braces demotion check actually ran. `None`
@@ -587,6 +594,14 @@ fn structured_launch_error(code: &str, message: String, details: serde_json::Val
     }
 
     ToolResult::error(message).with_structured(payload)
+}
+
+/// A launch or reopen counts as ready only when one of the app's windows is
+/// on screen. An app that closes its window without quitting (Slack) still
+/// lists it off screen, with no accessibility tree; a reopen that left it
+/// closed (an Electron test window on 2026-12-15) reported ready before.
+fn window_ready(windows: &[crate::windows::WindowInfo]) -> bool {
+    windows.iter().any(|window| window.is_on_screen)
 }
 
 fn launch_state(requested: bool, process_running: bool, window_ready: bool) -> serde_json::Value {
@@ -755,7 +770,7 @@ mod tests {
     use super::{
         is_cua_driver_bundle_id, local_file_target, name_miss_refusal, normalize_launch_url,
         preflight_file_urls, rank_launch_windows, response_identity, structured_launch_failure,
-        LaunchAppTool,
+        window_ready, LaunchAppTool,
     };
     use cua_driver_core::app_names::NameMiss;
     use cua_driver_core::tool::Tool;
@@ -789,6 +804,19 @@ mod tests {
         let structured = result.structured_content.expect("structured error");
         assert_eq!(structured["error"], "APP_NOT_INSTALLED");
         assert_eq!(structured["suggestions"], json!(["Keynote"]));
+    }
+
+    /// A reopened app whose only window stays closed is not ready.
+    #[test]
+    fn only_an_on_screen_window_makes_a_launch_ready() {
+        let shown = window(7, "Slack", 800.0, 600.0);
+        let closed = crate::windows::WindowInfo {
+            is_on_screen: false,
+            ..window(8, "Slack", 800.0, 600.0)
+        };
+        assert!(!window_ready(&[]));
+        assert!(!window_ready(std::slice::from_ref(&closed)));
+        assert!(window_ready(&[closed, shown]));
     }
 
     fn window(window_id: u32, title: &str, width: f64, height: f64) -> crate::windows::WindowInfo {

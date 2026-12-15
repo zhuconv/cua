@@ -45,7 +45,7 @@ fn def() -> &'static ToolDef {
             \n\
             A new snapshot of the same (pid, window_id) replaces this session's previous one and stales its tokens (`invalidated_snapshot_ids`); another session's read leaves them valid. `include_screenshot:false` returns the tree only and keeps the last screenshot's pixel frame while the window keeps its size; `include_accessibility_tree:false` returns only the screenshot and keeps the current snapshot's rows and tokens valid (use it, not `max_elements:1`, when you just need to look); adding `display_only:true` (live previews) also leaves the pixel frame alone. The tree can lie on some surfaces (Electron, Catalyst, virtualized rows with `h:1` frames): cross-check the screenshot, and use pixel x,y at action time only for elements missing from the tree.\n\
             \n\
-            Refusals: `window_id_not_found` reports whether the requested pid still exists (`stale_pid_alive`); if false, call `list_windows` without that pid to refresh both IDs. `window_owner_pid_mismatch` names the real `owner_pid` (sandboxed Open/Save panels belong to a panel service). `degraded_reason` `ax_window_unresolved` or `ax_app_launching` (the latter with `truncation_reason: app_lookup_timeout`) means an empty tree: re-snapshot, or act with `delivery_mode:\"foreground\"`; on an app's own popup (a menu in its own window), `ax_host_window_id` names the window whose tree holds the popup's elements: snapshot that window. `degraded_reason` `app_unresponsive` (with `truncation_reason: app_unresponsive`) means the app's main thread stopped answering accessibility: no input can reach it, so wait and re-snapshot. Closed menus are never read (opening one runs app code); the menu bar lists its titles, an open menu lists its items, and `invoke_menu` runs a menu path. `degraded_reason` `screen_locked` means the screen saver, display sleep or a lock hid every window from accessibility: wake and unlock the Mac, then re-snapshot; foreground input would reach the lock screen. `px_frame_mismatch` / `px_capture_unavailable` omit the unprovable screenshot; the AX payload stays valid.".into(),
+            Refusals: `window_id_not_found` reports whether the requested pid still exists (`stale_pid_alive`); if false, call `list_windows` without that pid to refresh both IDs. `window_owner_pid_mismatch` names the real `owner_pid` (sandboxed Open/Save panels belong to a panel service). `degraded_reason` `ax_window_unresolved` or `ax_app_launching` (the latter with `truncation_reason: app_lookup_timeout`) means an empty tree: re-snapshot, or act with `delivery_mode:\"foreground\"`; on an app's own popup (a menu in its own window), `ax_host_window_id` names the window whose tree holds the popup's elements: snapshot that window. `degraded_reason` `window_closed` means the app closed that window without quitting (it is off screen, so it has no tree, and background input refuses it with `window_closed`): ask the person to open it, then re-snapshot. `degraded_reason` `app_unresponsive` (with `truncation_reason: app_unresponsive`) means the app's main thread stopped answering accessibility: no input can reach it, so wait and re-snapshot. Closed menus are never read (opening one runs app code); the menu bar lists its titles, an open menu lists its items, and `invoke_menu` runs a menu path. `degraded_reason` `screen_locked` means the screen saver, display sleep or a lock hid every window from accessibility: wake and unlock the Mac, then re-snapshot; foreground input would reach the lock screen. `px_frame_mismatch` / `px_capture_unavailable` omit the unprovable screenshot; the AX payload stays valid.".into(),
         input_schema: cua_driver_core::window_state_view::extend_input_schema(serde_json::json!({
             "type": "object",
             "required": ["pid", "window_id"],
@@ -948,18 +948,38 @@ impl Tool for GetWindowStateTool {
                 // An app's own popup (a menu in its own borderless window) is
                 // held in the tree of the window that opened it (#7672).
                 let host = crate::ax::popup_host::popup_host_window_bounded(pid, window_id).await;
+                // A window its app closed (off screen on the current Space,
+                // app not hidden) has no tree either: say so, and send the
+                // agent to the person rather than to the front.
+                let closed = host.is_none()
+                    && tokio::task::spawn_blocking(move || {
+                        super::window_closed_by_app(window_id, super::app_is_hidden(pid))
+                    })
+                    .await
+                    .unwrap_or(false);
                 structured["degraded"] = serde_json::json!(true);
-                structured["degraded_reason"] = serde_json::json!(ax_window_unresolved_reason(
-                    window_id,
-                    pid,
-                    ax_window_count,
-                    ax_windows_error,
-                    host,
-                ));
-                structured["escalation"] = serde_json::json!({
-                    "recommended": "foreground",
-                    "reason": ax_window_unresolved_escalation(host),
-                });
+                if closed {
+                    structured["degraded_reason"] =
+                        serde_json::json!(super::closed_window_reason(window_id));
+                    structured["escalation"] = serde_json::json!({
+                        "recommended": "ask_user",
+                        "reason": "the window is closed: ask the person to open it, then \
+                                   snapshot it again. Taking the front would raise the app \
+                                   they closed.",
+                    });
+                } else {
+                    structured["degraded_reason"] = serde_json::json!(ax_window_unresolved_reason(
+                        window_id,
+                        pid,
+                        ax_window_count,
+                        ax_windows_error,
+                        host,
+                    ));
+                    structured["escalation"] = serde_json::json!({
+                        "recommended": "foreground",
+                        "reason": ax_window_unresolved_escalation(host),
+                    });
+                }
                 if let Some(host) = host {
                     structured["ax_host_window_id"] = serde_json::json!(host);
                 }
