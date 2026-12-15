@@ -551,15 +551,25 @@ fn settled_value(
     }
 }
 
+/// An Electron app's background left click is not preceded by the
+/// application-activated record. Electron 45.6.0 carries the Chromium patch
+/// "deliver clicks that another process posts to a background app": a click
+/// posted to an app that counts itself inactive reaches the page. Made to count
+/// itself active first, an Electron 45.6.0 test window took focus and its page
+/// got no click at all; and Slack answers that activation by raising itself
+/// 50 ms later unless a window has focus by then, which a coordinate click on
+/// 2026-12-15 did for about 0.17 s.
 fn pixel_activation_policy(
     button: &str,
     effective_foreground: bool,
     has_window: bool,
     route: PixelClickRoute,
+    electron: bool,
 ) -> PixelActivationPolicy {
     if effective_foreground {
         PixelActivationPolicy::ForegroundAssist
-    } else if button == "left" && has_window && route == PixelClickRoute::BackgroundPid {
+    } else if button == "left" && has_window && route == PixelClickRoute::BackgroundPid && !electron
+    {
         PixelActivationPolicy::AllowTargetWithoutRaise
     } else {
         PixelActivationPolicy::SuppressTarget
@@ -1945,8 +1955,13 @@ impl ClickTool {
                     Ok(route) => route,
                     Err(refusal) => return refusal,
                 };
-            let activation_policy =
-                pixel_activation_policy(&button_str, fg, window_id.is_some(), route);
+            let activation_policy = pixel_activation_policy(
+                &button_str,
+                fg,
+                window_id.is_some(),
+                route,
+                crate::browser::electron_js::ElectronJs::is_electron(pid),
+            );
 
             // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
             // A pixel click can land on a "Sign In" button that opens a sheet
@@ -3790,29 +3805,50 @@ mod tests {
     #[test]
     fn raw_background_left_click_restores_focus_without_raise_policy() {
         assert_eq!(
-            pixel_activation_policy("left", false, true, PixelClickRoute::BackgroundPid),
+            pixel_activation_policy("left", false, true, PixelClickRoute::BackgroundPid, false),
             PixelActivationPolicy::AllowTargetWithoutRaise
         );
         assert_eq!(
-            pixel_activation_policy("left", false, false, PixelClickRoute::BackgroundPid),
+            pixel_activation_policy("left", false, false, PixelClickRoute::BackgroundPid, false),
             PixelActivationPolicy::SuppressTarget
         );
         assert_eq!(
-            pixel_activation_policy("right", false, true, PixelClickRoute::BackgroundPid),
+            pixel_activation_policy("right", false, true, PixelClickRoute::BackgroundPid, false),
             PixelActivationPolicy::SuppressTarget
         );
         assert_eq!(
-            pixel_activation_policy("middle", false, true, PixelClickRoute::BackgroundPid),
+            pixel_activation_policy("middle", false, true, PixelClickRoute::BackgroundPid, false),
             PixelActivationPolicy::SuppressTarget
         );
         assert_eq!(
-            pixel_activation_policy("left", true, true, PixelClickRoute::ForegroundHid),
+            pixel_activation_policy("left", true, true, PixelClickRoute::ForegroundHid, false),
             PixelActivationPolicy::ForegroundAssist
         );
         assert_eq!(
-            pixel_activation_policy("left", false, true, PixelClickRoute::BackgroundJavaAwt),
+            pixel_activation_policy(
+                "left",
+                false,
+                true,
+                PixelClickRoute::BackgroundJavaAwt,
+                false
+            ),
             PixelActivationPolicy::SuppressTarget,
             "Java AWT receives background clicks without activate-without-raise"
+        );
+    }
+
+    /// A background left click on an Electron app goes out without the
+    /// activated record: the app's page takes a click only while the app
+    /// counts itself inactive, and Slack raises itself after the record.
+    #[test]
+    fn an_electron_apps_background_left_click_does_not_activate_it() {
+        assert_eq!(
+            pixel_activation_policy("left", false, true, PixelClickRoute::BackgroundPid, true),
+            PixelActivationPolicy::SuppressTarget
+        );
+        assert_eq!(
+            pixel_activation_policy("left", true, true, PixelClickRoute::ForegroundHid, true),
+            PixelActivationPolicy::ForegroundAssist
         );
     }
 
