@@ -131,8 +131,10 @@ pub fn finish_response(era: ProtocolEra, method: &str, mut response: Response) -
                 if !meta.is_object() {
                     *meta = json!({});
                 }
-                meta["io.modelcontextprotocol/serverInfo"] =
-                    json!({"name": "cua-driver", "version": env!("CARGO_PKG_VERSION")});
+                meta["io.modelcontextprotocol/serverInfo"] = json!({
+                    "name": crate::local_identity::MCP_SERVER_NAME,
+                    "version": env!("CARGO_PKG_VERSION"),
+                });
                 // The Skills extension requires cache hints on skills/get too.
                 if method == "server/discover"
                     || method == "skills/get"
@@ -293,7 +295,7 @@ mod tests {
         assert_eq!(result["cacheScope"], "private");
         assert_eq!(
             result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
-            "cua-driver"
+            crate::local_identity::MCP_SERVER_NAME
         );
         assert!(result.get("serverInfo").is_none());
         let structured = json!({"resultType": "domain-value", "private": [1, 2]});

@@ -3,8 +3,9 @@
 
 //! Content-free product telemetry for Cua Driver.
 //!
-//! Routine telemetry is enabled by default, with precedence
-//! `environment override -> persisted preference -> enabled`. Disabling
+//! Routine telemetry follows, in order, `environment override -> persisted
+//! preference -> local_identity::TELEMETRY_DEFAULT_ENABLED` (off in Deskmate's
+//! build, on upstream). Disabling
 //! telemetry stops every request while retaining the local installation ID.
 //! Normal uninstall also retains telemetry state; `telemetry reset-id` and
 //! `uninstall --purge` are the explicit identity-erasure paths.
@@ -241,7 +242,10 @@ fn effective_enabled() -> (bool, &'static str) {
     if let Some(value) = persisted_enabled() {
         return (value, "persisted");
     }
-    (true, "default")
+    (
+        cua_driver_core::local_identity::TELEMETRY_DEFAULT_ENABLED,
+        "default",
+    )
 }
 
 /// `[telemetry] enabled = "off"` in `$CUA_HOME/config.toml` (outside
@@ -1374,6 +1378,15 @@ fn version_major(value: Option<&str>) -> String {
     }
 }
 
+/// What the CLI says once, when telemetry starts: on by default, or turned on.
+fn telemetry_notice() -> &'static str {
+    if effective_enabled().1 == "default" {
+        "Cua Driver sends content-free product telemetry by default. Run `cua-driver telemetry disable` to stop it; `cua-driver telemetry status` shows the current setting."
+    } else {
+        "Cua Driver sends content-free product telemetry: it was turned on. Run `cua-driver telemetry disable` to stop it; `cua-driver telemetry status` shows the current setting."
+    }
+}
+
 pub fn ensure_first_run_registration() {
     if !is_enabled() || lifecycle_is_current() || lifecycle_retry_deferred() {
         return;
@@ -1391,9 +1404,7 @@ pub fn ensure_first_run_registration() {
         let _ = remove_file_if_exists(&home.join(TELEMETRY_INSTALL_CHANNEL_FILE_NAME));
         return;
     }
-    eprintln!(
-        "Cua Driver sends content-free product telemetry by default. Run `cua-driver telemetry disable` to stop it; `cua-driver telemetry status` shows the current setting."
-    );
+    eprintln!("{}", telemetry_notice());
     capture_install_locked(&home, &mut post_to_posthog);
 }
 
@@ -1412,9 +1423,7 @@ pub(crate) fn spawn_first_run_registration_worker() {
     if !is_enabled() || lifecycle_is_current() || lifecycle_retry_deferred() {
         return;
     }
-    eprintln!(
-        "Cua Driver sends content-free product telemetry by default. Run `cua-driver telemetry disable` to stop it; `cua-driver telemetry status` shows the current setting."
-    );
+    eprintln!("{}", telemetry_notice());
     let Ok(executable) = std::env::current_exe() else {
         return;
     };
@@ -2847,6 +2856,8 @@ mod tests {
     fn lifecycle_registration_is_single_writer_and_non_blocking_across_processes() {
         let _guard = env_lock();
         with_isolated_home(|root| {
+            // Delivery is tested with telemetry on, whatever the build's default.
+            set_enabled(true).unwrap();
             let mut winner = spawn_test_child("lifecycle-winner", root, 0);
             assert!(wait_for_path(
                 &root.join("winner-ready"),
@@ -2922,7 +2933,13 @@ mod tests {
     fn precedence_is_environment_then_persisted_then_default() {
         let _guard = env_lock();
         with_isolated_home(|_| {
-            assert_eq!(effective_enabled(), (true, "default"));
+            assert_eq!(
+                effective_enabled(),
+                (
+                    cua_driver_core::local_identity::TELEMETRY_DEFAULT_ENABLED,
+                    "default"
+                )
+            );
             set_enabled(false).unwrap();
             assert_eq!(effective_enabled(), (false, "persisted"));
             let mut env = Overrides::new();
@@ -2935,7 +2952,13 @@ mod tests {
     fn shared_cua_switches_turn_the_driver_off() {
         let _guard = env_lock();
         with_isolated_home(|home| {
-            assert_eq!(effective_enabled(), (true, "default"));
+            assert_eq!(
+                effective_enabled(),
+                (
+                    cua_driver_core::local_identity::TELEMETRY_DEFAULT_ENABLED,
+                    "default"
+                )
+            );
             let mut env = Overrides::new();
             env.set("DO_NOT_TRACK", "1")
                 .set(ENV_TELEMETRY_ENABLED, "true");
@@ -3064,6 +3087,8 @@ mod tests {
     fn lifecycle_markers_are_written_only_after_each_2xx() {
         let _guard = env_lock();
         with_isolated_home(|root| {
+            // Delivery is tested with telemetry on, whatever the build's default.
+            set_enabled(true).unwrap();
             let home = root.join(HOME_SUBDIRECTORY);
             let mut calls = 0;
             capture_install_until_posted(|_| {
@@ -3091,6 +3116,8 @@ mod tests {
     fn failed_lifecycle_delivery_defers_retries_without_marking_success() {
         let _guard = env_lock();
         with_isolated_home(|root| {
+            // Delivery is tested with telemetry on, whatever the build's default.
+            set_enabled(true).unwrap();
             let home = root.join(HOME_SUBDIRECTORY);
             let mut calls = 0;
             capture_install_until_posted(|_| {

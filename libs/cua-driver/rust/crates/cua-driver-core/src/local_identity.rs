@@ -25,6 +25,11 @@ pub const CLI_NAME: &str = "deskmate";
 /// agent's tools are `mcp__deskmate__*`, as the skill names them.
 pub const MCP_SERVER_NAME: &str = "deskmate";
 
+/// Whether product telemetry is on when nothing says otherwise (no opt-out
+/// variable, shared setting or `telemetry enable|disable`): Deskmate sends it
+/// only once the person turns it on. Upstream's default is on.
+pub const TELEMETRY_DEFAULT_ENABLED: bool = false;
+
 /// The name a person reads: the app's name in macOS (its CFBundleName and
 /// CFBundleDisplayName) and the product named in what the CLI prints.
 pub const DISPLAY_NAME: &str = "Deskmate";
@@ -61,6 +66,7 @@ mod tests {
         assert_eq!(NAMESPACE, "deskmate-driver");
         assert_eq!(CLI_NAME, "deskmate");
         assert_eq!(MCP_SERVER_NAME, "deskmate");
+        assert!(!TELEMETRY_DEFAULT_ENABLED);
         assert_eq!(DISPLAY_NAME, "Deskmate");
         assert_eq!(APP_NAME, "Deskmate");
         assert_eq!(BUNDLE_ID, "io.github.zhuconv.deskmate.driver");

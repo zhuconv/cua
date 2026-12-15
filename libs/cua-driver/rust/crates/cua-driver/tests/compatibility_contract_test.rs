@@ -203,9 +203,12 @@ fn assert_mcp_contract(driver: &mut RawDriver, fixture: &Value) {
         initialize["result"]["protocolVersion"],
         expected_initialize["protocol_version"]
     );
+    // The released fixture names upstream's server, cua-driver; this build
+    // names its own (local_identity::MCP_SERVER_NAME, deskmate).
+    assert!(expected_initialize["server_name"].is_string());
     assert_eq!(
         initialize["result"]["serverInfo"]["name"],
-        expected_initialize["server_name"]
+        cua_driver_core::local_identity::MCP_SERVER_NAME
     );
     semver::Version::parse(
         initialize["result"]["serverInfo"]["version"]
