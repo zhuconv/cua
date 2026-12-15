@@ -310,6 +310,11 @@ impl Tool for HotkeyTool {
         // nothing while reporting "Pressed". Such a combo runs its menu item
         // in the background instead (verified for Save), or is refused when
         // macOS keeps the item disabled.
+        //
+        // The user's front app is read first, as in press_key: preparing the
+        // key window can make the target raise itself, and a later read would
+        // name the target.
+        let prior_front = apps::frontmost_pid();
         let mut key_scope: Option<crate::input::skylight::WindowKeyScope> = None;
         if !fg {
             if let Some(wid) = window_id {
@@ -505,7 +510,6 @@ impl Tool for HotkeyTool {
         // SLPSSetFrontProcessWithOptions which can race the wildcard
         // suppressor — wrapping ensures both side-effects are observed
         // and the prior frontmost is restored if the activation lingers.
-        let prior_front = apps::frontmost_pid();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
         let prompt = PromptInput::from_args(&args);
 

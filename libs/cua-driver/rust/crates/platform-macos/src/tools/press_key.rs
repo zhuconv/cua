@@ -489,6 +489,13 @@ impl Tool for PressKeyTool {
         // combo runs its menu item through accessibility, or is refused when
         // macOS keeps the item disabled. The route takes its own lease, so it
         // runs before the gate below.
+        // The user's front app, read before anything below prepares the
+        // target's key window: the records make the target count itself
+        // active, and an app may then raise itself (Slack does, 50 ms later).
+        // Read after that, it names the target, and the restore after the key
+        // has nothing to put back.
+        let prior_front = apps::frontmost_pid();
+
         let mut key_scope: Option<crate::input::skylight::WindowKeyScope> = None;
         if should_route_background_menu_equivalent(fg, locked_input, window_id) {
             if let Some(wid) = window_id {
@@ -640,7 +647,6 @@ impl Tool for PressKeyTool {
         // The AX focus_element() pre-write also runs inside the closure
         // so any reflex activations it triggers are caught by both the
         // wildcard snapshot suppressor and the targeted FocusGuard lease.
-        let prior_front = apps::frontmost_pid();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
         let prompt = PromptInput::from_args(&args);
 

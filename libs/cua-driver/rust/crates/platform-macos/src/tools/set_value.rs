@@ -450,11 +450,13 @@ async fn calc_set_value(
     {
         return refusal;
     }
+    // The user's front app is read before the key window is prepared, as in
+    // press_key: the preparation can make the target raise itself.
+    let prior_front = apps::frontmost_pid();
     let _key_scope = match super::acquire_key_scope(pid, Some(window_id), false).await {
         Ok(scope) => scope,
         Err(refusal) => return refusal,
     };
-    let prior_front = apps::frontmost_pid();
     let snapshot = WindowChangeDetector::snapshot(prior_front);
     let typed_address = address.clone();
     let result = focus_guard::with_focus_suppressed(

@@ -141,6 +141,8 @@ pub struct WindowKeyScope {
     /// The app's on-screen windows before priming, front to back.
     order_before: Vec<u32>,
     primed: KeyPrime,
+    /// The app is an Electron app ([`deactivates_on_release`]).
+    electron: bool,
     /// Held for apps that route keys only while AppKit-active (GTK 3); it
     /// drops after key is handed back.
     activation: Option<crate::input::appkit_activation::ActivationLease>,
@@ -199,22 +201,26 @@ impl Drop for WindowKeyScope {
         if self.primed == KeyPrime::AlreadyKey {
             return;
         }
-        let Some(previous) = restore_target(
+        let previous = restore_target(
             self.target,
             self.previous,
             &self.order_before,
             &app_window_order(self.pid),
-        ) else {
-            return;
-        };
-        match self.primed {
-            KeyPrime::AlreadyKey => {}
-            KeyPrime::KeyRecords => {
-                post_window_key_records(self.pid, Some(self.target), previous);
+        );
+        if let Some(previous) = previous {
+            match self.primed {
+                KeyPrime::AlreadyKey => {}
+                KeyPrime::KeyRecords => {
+                    post_window_key_records(self.pid, Some(self.target), previous);
+                }
+                KeyPrime::AxFocusedWindow => {
+                    set_app_focused_window(self.pid, previous);
+                }
             }
-            KeyPrime::AxFocusedWindow => {
-                set_app_focused_window(self.pid, previous);
-            }
+        }
+        let app_is_front = crate::apps::frontmost_pid() == Some(self.pid);
+        if deactivates_on_release(self.primed, self.electron, app_is_front) {
+            post_app_defocus_record(self.pid, previous.unwrap_or(self.target));
         }
     }
 }
@@ -260,8 +266,42 @@ fn key_focus_of_pid(pid: pid_t) -> KeyFocus {
 
 /// Settle time between the key-window records. Without it the app can drop
 /// the focus record while it is still handling the defocus (measured on
-/// LibreOffice 26.8: about half the switches failed without a pause).
+/// LibreOffice 26.8: about half the switches failed without a pause). It came
+/// with upstream's 01cb13655 (CUA-1767, #5319), which made a LibreOffice
+/// window key without activating the app.
 const KEY_RECORD_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// The pause between the application-activated record and the make-key pair.
+///
+/// An Electron app gets none. The activated record makes AppKit post
+/// did-become-active, which Electron hands to the app's own JavaScript, and an
+/// app may raise its window when no window takes focus soon after. Slack 4.53
+/// waits 50 ms for a focused window and then calls `BrowserWindow.show()`,
+/// which activates it for real: with the 120 ms pause it came to the front and
+/// took the user's keyboard for about a second, before any key was sent. With
+/// the make-key pair right behind the activated record, Slack and an Electron
+/// 45.6.0 test window that copies Slack's handler reported window focus within
+/// 12-39 ms, stayed behind the user's app, and took every key.
+fn activation_settle(electron: bool) -> std::time::Duration {
+    if electron {
+        std::time::Duration::ZERO
+    } else {
+        KEY_RECORD_SETTLE
+    }
+}
+
+/// Whether releasing a key scope posts the application-deactivated record.
+///
+/// The key records leave the app counting itself active. An Electron app then
+/// keeps that state after the keys are sent: Slack reported itself frontmost
+/// and its window focused for 20 minutes, until the user clicked it, and an app
+/// that counts itself focused may mark what it shows as read or hold its
+/// notifications. The deactivated record ends that state (did-resign-active
+/// and window blur in the Electron test window). Never for the user's own
+/// front app, which would stop taking the user's keys.
+fn deactivates_on_release(primed: KeyPrime, electron: bool, app_is_front: bool) -> bool {
+    primed != KeyPrime::AlreadyKey && electron && !app_is_front
+}
 
 /// Move key status inside `pid` from `current` to `target` without activating
 /// the app, raising a window or touching the pointer. Every record goes to
@@ -273,6 +313,10 @@ const KEY_RECORD_SETTLE: std::time::Duration = std::time::Duration::from_millis(
 /// 2. focus record (0x0d, 0x8a=1) for `target`;
 /// 3. the make-key record pair (0x01/0x02) for `target`, as
 ///    [`make_exact_window_key`] sends after fronting, here without fronting.
+///
+/// Each record waits [`KEY_RECORD_SETTLE`] after the one before it, except
+/// that an Electron app's make-key pair follows the focus record at once
+/// ([`activation_settle`]).
 ///
 /// Returns `true` when every record was posted. Whether the app acted on them
 /// is for the caller to confirm.
@@ -298,7 +342,10 @@ pub fn post_window_key_records(pid: pid_t, current: Option<u32>, target: u32) ->
     let mut focus = focus_record(target);
     focus[0x8A] = 0x01;
     ok &= send(&focus);
-    std::thread::sleep(KEY_RECORD_SETTLE);
+    let settle = activation_settle(crate::browser::electron_js::ElectronJs::is_electron(pid));
+    if !settle.is_zero() {
+        std::thread::sleep(settle);
+    }
     for event_kind in [0x01, 0x02] {
         ok &= send(&make_key_window_record(target, event_kind));
     }
@@ -387,6 +434,7 @@ pub fn enter_exact_window_key(pid: pid_t, target_wid: u32) -> Result<WindowKeySc
         previous,
         order_before,
         primed,
+        electron: crate::browser::electron_js::ElectronJs::is_electron(pid),
         activation: None,
     })
 }
@@ -1944,7 +1992,10 @@ mod tests {
 
 #[cfg(test)]
 mod key_prime_tests {
-    use super::{defocused, prime_exact_window_key, restore_target, KeyFocus, KeyPrime};
+    use super::{
+        activation_settle, deactivates_on_release, defocused, prime_exact_window_key,
+        restore_target, KeyFocus, KeyPrime, KEY_RECORD_SETTLE,
+    };
     use crate::ax::exact_target::AxWindowId;
     use std::cell::Cell;
 
@@ -2117,6 +2168,35 @@ mod key_prime_tests {
         assert_eq!(defocused(Some(7), 7), None);
         assert_eq!(defocused(Some(9), 7), Some(9));
         assert_eq!(defocused(None, 7), None);
+    }
+
+    /// Slack raises itself 50 ms after the activated record when no window
+    /// has focus by then: an Electron app's make-key pair must not wait.
+    /// Other apps keep upstream's LibreOffice pause.
+    #[test]
+    fn an_electron_apps_make_key_pair_follows_the_activated_record_at_once() {
+        assert!(activation_settle(true).is_zero());
+        assert_eq!(activation_settle(false), KEY_RECORD_SETTLE);
+        assert!(KEY_RECORD_SETTLE > std::time::Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_background_electron_app_is_deactivated_after_its_keys() {
+        assert!(deactivates_on_release(KeyPrime::KeyRecords, true, false));
+        assert!(deactivates_on_release(
+            KeyPrime::AxFocusedWindow,
+            true,
+            false
+        ));
+    }
+
+    /// No record was posted, the app is not Electron, or it is the user's
+    /// front app: leave its activation alone.
+    #[test]
+    fn other_key_scopes_leave_the_apps_activation_alone() {
+        assert!(!deactivates_on_release(KeyPrime::AlreadyKey, true, false));
+        assert!(!deactivates_on_release(KeyPrime::KeyRecords, false, false));
+        assert!(!deactivates_on_release(KeyPrime::KeyRecords, true, true));
     }
 
     #[test]
