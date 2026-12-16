@@ -139,32 +139,112 @@ impl HandOffReason {
 /// The code of a refusal for working in front without the person's yes.
 pub const FOREGROUND_NEEDS_YES: &str = "foreground_needs_yes";
 
+/// The argument an agent outside a Deskmate task (one in a terminal) sets on a
+/// call once the user said yes, in its own chat, to that step in front of
+/// them. A Deskmate task's agent is answered in Deskmate instead, and the
+/// argument changes nothing for it.
+pub const FOREGROUND_YES_ARG: &str = "user_allowed_foreground";
+
+/// Input tools that act on the desktop itself when aimed at it.
+const DESKTOP_INPUT: &[&str] = &[
+    "click",
+    "double_click",
+    "right_click",
+    "type_text",
+    "press_key",
+    "hotkey",
+    "scroll",
+    "drag",
+    "move_cursor",
+];
+
 /// Whether an agent call works in front of the person: it brings a window to
 /// the front, sends input in the foreground (which moves their pointer and
 /// raises the window), or sends input to the desktop itself.
 pub fn is_foreground_call(tool: &str, args: &Value) -> bool {
-    const DESKTOP_INPUT: &[&str] = &[
-        "click",
-        "double_click",
-        "right_click",
-        "type_text",
-        "press_key",
-        "hotkey",
-        "scroll",
-        "drag",
-        "move_cursor",
-    ];
     tool == "bring_to_front"
         || args
             .get("delivery_mode")
             .and_then(Value::as_str)
             .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("foreground"))
-        || (DESKTOP_INPUT.contains(&tool)
-            && args
-                .get("target")
-                .and_then(|target| target.get("kind"))
-                .and_then(Value::as_str)
-                == Some("desktop"))
+        || (DESKTOP_INPUT.contains(&tool) && aims_at_desktop(args))
+}
+
+/// Input on the desktop: a typed desktop target, or `scope: "desktop"`.
+/// Dispatch rewrites the first into the second before the gate runs
+/// ([`crate::action_target::normalize_action_target`]), and a caller can send
+/// the scope itself.
+fn aims_at_desktop(args: &Value) -> bool {
+    args.get("scope").and_then(Value::as_str) == Some("desktop")
+        || args
+            .get("target")
+            .and_then(|target| target.get("kind"))
+            .and_then(Value::as_str)
+            == Some("desktop")
+}
+
+/// Whether `tool` takes [`FOREGROUND_YES_ARG`]: every tool a call in front of
+/// the person can name, and the batch tools whose steps inherit it.
+pub fn accepts_foreground_yes(tool: &str, schema: &Value) -> bool {
+    tool == "bring_to_front"
+        || tool == crate::batch_tools::RUN_STEPS_TOOL
+        || tool == crate::script_tool::RUN_SCRIPT_TOOL
+        || DESKTOP_INPUT.contains(&tool)
+        || schema
+            .get("properties")
+            .and_then(|properties| properties.get("delivery_mode"))
+            .is_some()
+}
+
+/// The JSON schema of [`FOREGROUND_YES_ARG`].
+pub fn foreground_yes_schema() -> Value {
+    json!({
+        "type": "boolean",
+        "description": "true only after the user said yes in chat to this step in front of them \
+                        (bring_to_front, delivery_mode \"foreground\", input on the desktop: these \
+                        move their pointer or keyboard focus). Being asked to do the task is not a \
+                        yes. A Deskmate task's agent is answered in Deskmate instead."
+    })
+}
+
+tokio::task_local! {
+    /// The user's yes to working in front, carried by the call being
+    /// dispatched, for the steps a batch tool dispatches inside it.
+    static FOREGROUND_YES: bool;
+}
+
+/// Take [`FOREGROUND_YES_ARG`] off a call's arguments, so no platform tool
+/// sees it: whether the call, or the call it runs inside, carries the yes.
+pub fn take_foreground_yes(args: &mut Value) -> bool {
+    let said = args
+        .as_object_mut()
+        .and_then(|arguments| arguments.remove(FOREGROUND_YES_ARG))
+        == Some(Value::Bool(true));
+    said || inherited_foreground_yes()
+}
+
+/// Run a tool's work with `yes` reaching the calls it dispatches.
+pub async fn with_foreground_yes<F: Future>(yes: bool, work: F) -> F::Output {
+    FOREGROUND_YES.scope(yes, work).await
+}
+
+fn inherited_foreground_yes() -> bool {
+    FOREGROUND_YES.try_with(|yes| *yes).unwrap_or(false)
+}
+
+fn says_user_allowed_foreground(args: &Value) -> bool {
+    args.get(FOREGROUND_YES_ARG) == Some(&Value::Bool(true)) || inherited_foreground_yes()
+}
+
+/// Whether a connection is one agents reach the driver over: MCP (stdio or
+/// HTTP) or the CLI's one-shot connection, as the session layer reads it off
+/// the id.
+fn is_agent_connection(transport: &str) -> bool {
+    use crate::session::SessionClientKind;
+    matches!(
+        crate::session::infer_transport_metadata(transport).1,
+        SessionClientKind::Mcp | SessionClientKind::Cli
+    )
 }
 
 /// Why an agent call was refused.
@@ -181,6 +261,9 @@ pub enum StopReason {
     ForegroundNeedsYes,
     /// The person said no to working in front of this app, for this turn.
     ForegroundRefused,
+    /// An agent outside a Deskmate task asked to work in front without saying
+    /// that the user allowed it.
+    ForegroundAskUser,
 }
 
 impl StopReason {
@@ -191,6 +274,7 @@ impl StopReason {
             Self::HandedBack => "handed_back",
             Self::ForegroundNeedsYes => "needs_yes",
             Self::ForegroundRefused => "refused",
+            Self::ForegroundAskUser => "ask_user",
         }
     }
 }
@@ -241,9 +325,23 @@ impl Stop {
                 "The user said no to working in front of pid {pid} for this turn. Carry on in the \
                  background, or stop and tell them what you couldn't do."
             ),
+            StopReason::ForegroundAskUser => format!(
+                "Working in front of the user needs their yes: bringing a window to the front, \
+                 input with delivery_mode \"foreground\" and input on the desktop move their \
+                 pointer and keyboard focus. Keep to the background first: element tokens, \
+                 set_value, invoke_menu, and clicks or keys at a point in the window (pid, \
+                 window_id, x, y) with delivery_mode \"background\", which leave their pointer \
+                 alone. If only the front will do, stop and ask the user in chat: say what you \
+                 would do in front of them and why, or tell them exactly what to click \
+                 themselves. Being asked to do the task is not a yes. Only after they say yes, \
+                 send this call again with \"{FOREGROUND_YES_ARG}\": true. Don't reach the front \
+                 another way, such as open or osascript."
+            ),
         };
         let code = match self.reason {
-            StopReason::ForegroundNeedsYes | StopReason::ForegroundRefused => FOREGROUND_NEEDS_YES,
+            StopReason::ForegroundNeedsYes
+            | StopReason::ForegroundRefused
+            | StopReason::ForegroundAskUser => FOREGROUND_NEEDS_YES,
             _ => USER_IN_CONTROL,
         };
         ToolResult::error(message.clone()).with_structured(json!({
@@ -536,10 +634,11 @@ impl Control {
             .collect()
     }
 
-    /// A call that works in front of the person, from a connection Deskmate
-    /// tagged, stops unless the person allowed its agent that app this turn.
-    /// Untagged connections (the person's own agents in a terminal, the
-    /// viewer's) are not asked.
+    /// A call that works in front of the person stops unless they said yes.
+    /// From a connection Deskmate tagged, the person answers in Deskmate, for
+    /// that app until the agent's turn ends. Any other MCP or CLI connection
+    /// (an agent in a terminal, Deskmate's own Watch) says on the call, with
+    /// [`FOREGROUND_YES_ARG`], that the user allowed it.
     fn foreground_stop(
         &mut self,
         tool: &str,
@@ -550,7 +649,6 @@ impl Control {
         if !is_foreground_call(tool, args) {
             return None;
         }
-        let tag = transport_key(args).and_then(|transport| self.tags.get(transport))?;
         let last = session.and_then(|session| self.last_window.get(session)).map(|seen| seen.window);
         let window = match target {
             Some(Target {
@@ -562,7 +660,19 @@ impl Control {
                 .unwrap_or(WindowRef { pid, window_id: 0 }),
             None => last.unwrap_or(WindowRef { pid: 0, window_id: 0 }),
         };
-        let tag = tag.clone();
+        let transport = transport_key(args)?;
+        let Some(tag) = self.tags.get(transport).cloned() else {
+            // No one can answer this agent in Deskmate: it asks in its own
+            // chat. A caller in the driver's own process (an embedding host,
+            // the SDK) answers for itself.
+            if !is_agent_connection(transport) || says_user_allowed_foreground(args) {
+                return None;
+            }
+            return Some(Stop {
+                reason: StopReason::ForegroundAskUser,
+                window,
+            });
+        };
         let answer = match target {
             Some(target) => self.foreground.get_mut(&(tag, target.pid)).map(|answer| {
                 answer.spent = true;
@@ -1764,20 +1874,110 @@ mod tests {
         assert!(is_foreground_call("bring_to_front", &json!({"pid": 1})));
         assert!(is_foreground_call("click", &json!({"pid": 1, "delivery_mode": "Foreground"})));
         assert!(is_foreground_call("click", &json!({"target": {"kind": "desktop"}, "x": 1, "y": 2})));
+        // Dispatch hands the gate a desktop target as the scope it normalized it to.
+        assert!(is_foreground_call("click", &json!({"scope": "desktop", "x": 1, "y": 2})));
+        assert!(is_foreground_call("press_key", &json!({"scope": "desktop", "key": ","})));
+        assert!(!is_foreground_call("click", &json!({"scope": "window", "pid": 1, "window_id": 2})));
         assert!(!is_foreground_call("click", &json!({"pid": 1, "delivery_mode": "background"})));
         assert!(!is_foreground_call("get_desktop_state", &json!({"target": {"kind": "desktop"}})));
+        assert!(!is_foreground_call("get_desktop_state", &json!({"scope": "desktop"})));
         assert!(!is_foreground_call("launch_app", &json!({"bundle_id": "com.apple.TextEdit"})));
+    }
+
+    fn with_yes(mut args: Value) -> Value {
+        args[FOREGROUND_YES_ARG] = json!(true);
+        args
+    }
+
+    /// Connection ids as dispatch hands them to the gate: runtime-private,
+    /// with the kind the session layer reads off them.
+    const CLI: &str = "__cua_runtime_t:cli-explicit";
+    const MCP: &str = "__cua_runtime_t:mcp-7";
+    const IN_PROCESS: &str = "__cua_runtime_t:trusted-1";
+
+    #[tokio::test]
+    async fn an_agent_in_a_terminal_works_in_front_only_once_it_says_the_user_allowed_it() {
+        let state = ControlState::new();
+        let desktop = json!({"scope": "desktop", "x": 1, "y": 2, "_transport_session_id": CLI});
+        for (tool, args) in [
+            ("bring_to_front", through(OTHER, CLI)),
+            ("bring_to_front", through(OTHER, MCP)),
+            ("click", foreground(W, MCP)),
+            ("click", desktop.clone()),
+            ("press_key", desktop.clone()),
+        ] {
+            let stop = state
+                .admit(tool, Some("terminal"), &args, None)
+                .await
+                .unwrap_err();
+            assert_eq!(stop.reason, StopReason::ForegroundAskUser, "{tool} {args}");
+            let result = stop.into_result(Some("terminal"));
+            let structured = result.structured_content.clone().unwrap();
+            assert_eq!(structured["code"], FOREGROUND_NEEDS_YES);
+            assert_eq!(structured["reason"], "ask_user");
+            let text = serde_json::to_string(&result).unwrap();
+            assert!(text.contains("ask the user in chat"), "{text}");
+            assert!(text.contains(FOREGROUND_YES_ARG), "{text}");
+
+            // Once the user said yes in its chat, it says so on the call.
+            state
+                .admit(tool, Some("terminal"), &with_yes(args.clone()), None)
+                .await
+                .unwrap();
+            // A batch tool's steps inherit the yes of the call they run in.
+            with_foreground_yes(true, state.admit(tool, Some("terminal"), &args, None))
+                .await
+                .unwrap();
+        }
+        // Anything but true is no yes.
+        let mut maybe = foreground(W, CLI);
+        maybe[FOREGROUND_YES_ARG] = json!("true");
+        assert!(state.admit("click", Some("terminal"), &maybe, None).await.is_err());
+        // The background needs no yes.
+        state
+            .admit("click", Some("terminal"), &through(W, CLI), None)
+            .await
+            .unwrap();
+        // A caller in the driver's own process answers for itself.
+        state
+            .admit("bring_to_front", Some("host"), &through(W, IN_PROCESS), None)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn dispatch_takes_the_yes_off_the_arguments_and_steps_inherit_it() {
+        let mut args = with_yes(json!({"pid": 1}));
+        assert!(take_foreground_yes(&mut args));
+        assert_eq!(args, json!({"pid": 1}));
+        let mut args = json!({"pid": 1});
+        assert!(!take_foreground_yes(&mut args));
+        let inherited = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(with_foreground_yes(true, async {
+                take_foreground_yes(&mut json!({"pid": 1}))
+            }));
+        assert!(inherited);
+    }
+
+    #[test]
+    fn the_yes_is_offered_wherever_a_call_can_work_in_front() {
+        let open = json!({"type": "object", "properties": {}});
+        let delivery = json!({"type": "object", "properties": {"delivery_mode": {"type": "string"}}});
+        for tool in ["bring_to_front", "run_steps", "run_script", "click", "press_key", "drag"] {
+            assert!(accepts_foreground_yes(tool, &open), "{tool}");
+        }
+        assert!(accepts_foreground_yes("set_value", &delivery));
+        for tool in ["get_window_state", "list_windows", "launch_app", "hand_off"] {
+            assert!(!accepts_foreground_yes(tool, &open), "{tool}");
+        }
     }
 
     #[tokio::test]
     async fn a_tagged_agent_works_in_front_only_once_the_person_allows_it() {
         let state = ControlState::new();
         state.tag_transport("conn-a", "task-1");
-        // The person's own agents (untagged connections) are not asked.
-        state
-            .admit("bring_to_front", Some("terminal"), &through(OTHER, "conn-b"), None)
-            .await
-            .unwrap();
         // In the background a tagged agent goes on; in front it needs a yes.
         state.admit("click", Some("a"), &through(W, "conn-a"), None).await.unwrap();
         let stop = state
@@ -1789,6 +1989,16 @@ mod tests {
         let structured = result.structured_content.clone().unwrap();
         assert_eq!(structured["code"], FOREGROUND_NEEDS_YES);
         assert_eq!(structured["reason"], "needs_yes");
+        // Its own word is not the person's: only Deskmate answers it.
+        for args in [
+            with_yes(foreground(W, "conn-a")),
+            with_yes(json!({"scope": "desktop", "x": 1, "y": 2, "_transport_session_id": "conn-a"})),
+        ] {
+            assert_eq!(
+                state.admit("click", Some("a"), &args, None).await.unwrap_err().reason,
+                StopReason::ForegroundNeedsYes
+            );
+        }
 
         // Only an agent that asked can be answered.
         assert!(state.decide_foreground(W, true).is_err());

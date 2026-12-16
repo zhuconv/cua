@@ -882,6 +882,7 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
         crate::tool_schema::refresh_window_timeout(&mut schema);
     }
     let closed = schema["additionalProperties"] == false;
+    let foreground_yes = crate::human_control::accepts_foreground_yes(tool_name, &schema);
     let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
         return schema;
     };
@@ -904,6 +905,13 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
         properties
             .entry(crate::ui_tree_revision::UI_TREE_REVISION_ARG)
             .or_insert_with(crate::ui_tree_revision::schema);
+    }
+    // The gate reads the user's yes to a step in front of them (see
+    // `crate::human_control`); dispatch takes it off before the tool runs.
+    if foreground_yes {
+        properties
+            .entry(crate::human_control::FOREGROUND_YES_ARG)
+            .or_insert_with(crate::human_control::foreground_yes_schema);
     }
     if !crate::action_target::supports_typed_target(tool_name) {
         return schema;
@@ -2439,6 +2447,8 @@ impl ToolRegistry {
         } else {
             None
         };
+        // The gate above has read it; the steps a batch tool runs inherit it.
+        let foreground_yes = crate::human_control::take_foreground_yes(&mut args);
 
         // Admit the call into its session before any resource adapter can ask
         // a person, so a call waiting on consent counts as in flight: neither
@@ -2803,7 +2813,8 @@ impl ToolRegistry {
             crate::security_prompt::PromptInput::for_mode(context.mode()).stamp(&mut args);
         }
         crate::tool_activity::note_tool_activity();
-        let invoke = tool.invoke(args.clone());
+        let invoke =
+            crate::human_control::with_foreground_yes(foreground_yes, tool.invoke(args.clone()));
         let mut result =
             crate::recording::scope_dispatch_click_capture(pending_turn.as_ref(), async {
                 match (&input_admission.desktop, lane_refusal) {
@@ -6715,6 +6726,96 @@ resources:
             expected,
             "must refuse before invocation"
         );
+    }
+
+    /// Input on the desktop moves the user's real pointer and keys go to their
+    /// front app. A typed desktop target is normalized to `scope:"desktop"`
+    /// before the human-control gate runs, so the gate must stop that shape
+    /// too, and the user's yes must not reach the platform tool. Agents come
+    /// over a transport (MCP, or the CLI's one-shot connection); a caller in
+    /// the driver's own process is not asked.
+    #[tokio::test]
+    async fn desktop_input_needs_the_user_s_yes_and_the_tool_never_sees_it() {
+        use crate::human_control::FOREGROUND_YES_ARG;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let last_args = Arc::new(Mutex::new(None));
+        let mut registry = super::ToolRegistry::new();
+        registry.register(Box::new(ArgumentProbe {
+            hits: hits.clone(),
+            last_args: last_args.clone(),
+            def: super::ToolDef {
+                name: "press_key".into(),
+                description: "test input".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "key": {"type": "string"},
+                        "scope": {"type": "string"},
+                        "delivery_mode": crate::tool_schema::delivery_mode_schema()
+                    },
+                    "additionalProperties": false
+                }),
+                read_only: false,
+                destructive: false,
+                idempotent: false,
+                open_world: false,
+            },
+        }));
+        let advertised = registry
+            .get_def("press_key")
+            .expect("press_key is registered")
+            .to_list_entry();
+        assert!(
+            advertised["inputSchema"]["properties"]
+                .get(FOREGROUND_YES_ARG)
+                .is_some(),
+            "{advertised}"
+        );
+
+        // A connection Deskmate didn't start: the CLI's, say.
+        let transport = "cli-desktop-input-test";
+        for args in [
+            serde_json::json!({"target": {"kind": "desktop", "display_id": "primary"}, "key": ","}),
+            serde_json::json!({"scope": "desktop", "key": ","}),
+        ] {
+            let mut args = args;
+            args["_transport_session_id"] = serde_json::json!(transport);
+            let result = registry
+                .invoke_from_trusted_adapter("press_key", args.clone())
+                .await;
+            assert_eq!(result.is_error, Some(true), "{args}");
+            let structured = result.structured_content.expect("structured refusal");
+            assert_eq!(structured["code"], "foreground_needs_yes", "{structured}");
+            assert_eq!(structured["reason"], "ask_user", "{structured}");
+            assert_eq!(hits.load(Ordering::SeqCst), 0, "refused before delivery: {args}");
+        }
+
+        let result = registry
+            .invoke_from_trusted_adapter(
+                "press_key",
+                serde_json::json!({
+                    "scope": "desktop",
+                    "key": ",",
+                    FOREGROUND_YES_ARG: true,
+                    "_transport_session_id": transport,
+                }),
+            )
+            .await;
+        let structured = result.structured_content.clone().unwrap_or_default();
+        assert_ne!(structured["code"], "foreground_needs_yes", "{result:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "{result:?}");
+        let delivered = last_args.lock().unwrap().clone().unwrap();
+        assert!(delivered.get(FOREGROUND_YES_ARG).is_none(), "{delivered}");
+
+        // The driver's own process answers for itself.
+        let result = registry
+            .invoke_with_context(
+                "press_key",
+                serde_json::json!({"scope": "desktop", "key": ","}),
+                standard_context(),
+            )
+            .await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "{result:?}");
     }
 
     #[tokio::test]

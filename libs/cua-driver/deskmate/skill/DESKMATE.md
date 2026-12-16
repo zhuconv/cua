@@ -29,14 +29,24 @@ this one, follow this one.
   `hand_off` with that `reason` and a `message` that says exactly what to do.
   Then wait as above. Never guess credentials or work around the step.
 - **Stay out of the user's way.** Work in the background: element tokens,
-  `set_value`, `invoke_menu`, background input. Bringing a window to the
-  front, input with `delivery_mode: "foreground"` and input on the desktop
-  move the user's pointer and windows, so the driver refuses them with
-  `foreground_needs_yes` until the user allows it. When only the front will
-  do, call `hand_off` with reason `foreground` and a `message` that says what
-  you want to do there and why, then wait as above. If they allow it, call
-  `claim_control` and try again; if they don't, carry on in the background or
-  stop and tell them.
+  `set_value`, `invoke_menu`, and clicks or keys at a point in the window
+  (`pid`, `window_id`, `x`, `y`) with background delivery, which leave the
+  user's pointer alone. Try those before deciding only the front will do.
+  Bringing a window to the front, input with `delivery_mode: "foreground"` and
+  input on the desktop move the user's pointer and keyboard focus, so the
+  driver refuses them with `foreground_needs_yes` until the user allows it.
+  The refusal says how to ask:
+  - In a Deskmate task, call `hand_off` with reason `foreground` and a
+    `message` that says what you want to do there and why, then wait as
+    above. If they allow it, call `claim_control` and try again.
+  - Anywhere else, such as a terminal, stop and ask in chat: say what you
+    would do in front of them and why, or tell them exactly what to click
+    themselves. Being asked to do the task is not a yes. Only after they say
+    yes, send the call again with `"user_allowed_foreground": true`.
+
+  If they say no, carry on in the background or stop and tell them. Don't
+  bring an app forward from the shell either: `open` without `-g`, a URL such
+  as `raycast://`, or `osascript` activation take their focus just the same.
 - **No virtual displays.** `agent_display` cannot create a display in this
   build: macOS treats one as a real screen and moves the user's Dock, menu bar
   and windows onto it. Work on the window where it is; if it has to stay
